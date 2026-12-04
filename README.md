@@ -140,45 +140,30 @@ npm --prefix frontend run build
 reference is available at `/docs`; use Vite's port-8000 proxy when developing the
 frontend.
 
-## Supervised Codex rotation
-
-`agenthop auto` keeps an interactive Codex terminal attached while it checks its
-own launched profile every 120 seconds (override with `--poll-interval`). Usage
-requests allow 15 seconds for the Codex app-server to respond. The dashboard
-refreshes automatically once per hour and shows a positive available credit count
-under **Usage resets left**, or **Unavailable** otherwise. Credits are redeemed
-only through the manual reset action. Tray refreshes allow up to 90 seconds for
-multiple account probes; unusually large profile collections can still time out.
-The supervisor changes profiles only after the authoritative
-five-hour or weekly counter is at 100%, never consumes reset credits, and resumes
-the proven root session with `continue` after a switch. It deliberately does not
-switch on critical, unknown, or failed usage checks.
+## Manual account switching
 
 ```bash
+agenthop sync
+agenthop switch account-02
 codex-auto resume SESSION_ID
-codex-auto "your initial prompt"
-agenthop auto -- resume SESSION_ID
-agenthop auto --poll-interval 60 --continue-prompt continue -- "your initial prompt"
+agenthop switch account-02 --resume SESSION_ID
 ```
 
-The npm package installs `codex-auto`, which forwards all arguments as Codex
-arguments to `agenthop auto --`. For example, `codex-auto --help` shows Codex
-help; use `agenthop auto --help` for supervisor options. Existing `codex-auto`
-shell functions remain compatible and take precedence over the installed command.
-You can run multiple terminal instances at once: each independently tracks and
-resumes its own root session, while profile selection is briefly coordinated on
-disk. Usage probes do not hold the shared activation lock. If no usable profile
-exists at startup, AgentHop returns to the shell with exit code 75. If a running
-profile is exhausted with no replacement, its Codex terminal stays interactive
-with automatic rotation disabled until it exits; AgentHop does not wait for capacity.
-Use Ctrl-C to stop only that terminal's supervisor. For safety, if AgentHop cannot uniquely match
-the running process's root rollout to the shared Codex SQLite index, it leaves
-the process running and disables automatic rotation rather than resuming a
-possibly wrong thread.
+Switching prepares the shared session files and thread index, then sets the account
+for future launches. Exit the current Codex terminal before resuming the same
+session with another account. Use `--resume SESSION_ID` to switch and reopen a
+specific thread in one command using Codex's normal permission settings.
 
-AgentHop never queues reviewer messages or injects prompts into a running session.
-Ctrl-C interrupts pending usage checks, stops the owned Codex child, and restores
-the terminal before returning to the shell.
+`agenthop sync` also merges existing profile instructions into
+`~/.codex/AGENTS.md` and links each profile to that file. Edit the shared file to
+update the instructions for all accounts. Repository instructions are scoped to
+their projects.
+
+`codex-auto` runs Codex directly with full filesystem permissions and approvals
+disabled. It honors an explicit `CODEX_HOME`, otherwise reads the manually selected
+profile and defaults to `~/.codex` when no selected profile exists. It uses the
+shared Codex SQLite directory by default and works without the AgentHop runtime.
+Shell functions from older installs can delegate directly with `command codex-auto "$@"`.
 
 ## Publishing a release
 

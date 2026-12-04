@@ -169,7 +169,7 @@ def create_app(service: AccountService | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=500, detail=f"activation failed: {exc}"
             ) from exc

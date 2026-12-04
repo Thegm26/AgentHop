@@ -16,11 +16,11 @@ test("npm metadata exposes the Linux launcher", () => {
   assert.equal(packageMetadata.name, "@thegm26/agenthop");
   assert.equal(packageMetadata.os[0], "linux");
   assert.equal(packageMetadata.bin.agenthop, "bin/agenthop.js");
-  assert.equal(packageMetadata.bin["codex-auto"], "bin/codex-auto.js");
+  assert.equal(packageMetadata.bin["codex-auto"], "bin/codex-auto.sh");
   assert.equal(packageMetadata.scripts.postinstall, undefined);
 });
 
-test("launcher routes desktop, API, and headless auto commands without install hooks", () => {
+test("launcher routes desktop, API, and manual profile commands", () => {
   assert.deepEqual(parseInvocation([]), { mode: "desktop", args: [] });
   assert.deepEqual(parseInvocation(["--port", "9123"]), {
     mode: "desktop",
@@ -30,63 +30,55 @@ test("launcher routes desktop, API, and headless auto commands without install h
     mode: "api",
     args: ["--port", "8765"],
   });
-  assert.deepEqual(parseInvocation(["auto", "--", "resume", "thread-1"]), {
-    mode: "auto",
-    args: ["--", "resume", "thread-1"],
+  assert.deepEqual(parseInvocation(["switch", "account-02", "--resume", "thread-1"]), {
+    mode: "switch",
+    args: ["account-02", "--resume", "thread-1"],
   });
+  assert.deepEqual(parseInvocation(["sync"]), { mode: "sync", args: [] });
   assert.equal(
     runtimeDirectory("0.2.1", { XDG_CACHE_HOME: "/tmp/agenthop-cache" }, "/home/test"),
     "/tmp/agenthop-cache/agenthop/0.2.1",
   );
 });
 
-test("top-level help documents polling without automatic review messages", () => {
+test("top-level help documents manual switching and sync", () => {
   const output = execFileSync("node", ["bin/agenthop.js", "--help"], { encoding: "utf8" });
-  assert.match(output, /--poll-interval SECONDS/);
-  assert.doesNotMatch(output, /review-drain/);
+  assert.match(output, /switch ACCOUNT/);
+  assert.match(output, /agenthop sync/);
 });
 
-test("codex-auto forwards literal Codex arguments and the supervisor exit status", () => {
+test("codex-auto works with only Codex, honors profile selection, and forwards literal arguments", () => {
   const directory = mkdtempSync(join(tmpdir(), "agenthop-launcher-"));
   try {
     const commands = join(directory, "commands");
-    const pythonDirectory = join(runtimeDirectory(packageMetadata.version, {
-      XDG_CACHE_HOME: directory,
-    }), "bin");
     mkdirSync(commands, { recursive: true });
-    mkdirSync(pythonDirectory, { recursive: true });
-    writeFileSync(join(commands, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    const captured = join(directory, "arguments.json");
-    writeFileSync(join(pythonDirectory, "python"), `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-if (args[0] === "-c") process.exit(0);
-fs.writeFileSync(process.env.AGENTHOP_TEST_ARGUMENTS, JSON.stringify(args));
+    const profiles = join(directory, ".codex-profiles");
+    const selected = join(profiles, "account-02");
+    mkdirSync(selected, { recursive: true });
+    writeFileSync(join(commands, "codex"), `#!${process.execPath}
+console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(),
+  home: process.env.CODEX_HOME, sqlite: process.env.CODEX_SQLITE_HOME }));
 process.exit(37);
 `, { mode: 0o755 });
-    for (const args of [
-      [],
-      ["resume"],
-      ["resume", "session with spaces", "--last"],
-      ["a prompt with 'quotes', $variables, and ; punctuation", "--model", "example"],
-      ["--help"],
-      ["--version"],
-      ["-h", "-v", "--", ""],
+    for (const [marker, explicit, expected] of [
+      [null, undefined, join(directory, ".codex")],
+      ["missing", undefined, join(directory, ".codex")],
+      ["account-02", undefined, selected],
+      ["account-02", "/custom/home", "/custom/home"],
     ]) {
-      const result = spawnSync(process.execPath, ["bin/codex-auto.js", ...args], {
+      if (marker) writeFileSync(join(profiles, ".active"), marker + "\n");
+      const args = ["resume", "session-id", "a prompt with 'quotes', $variables, and ; punctuation"];
+      const result = spawnSync(join(process.cwd(), "bin/codex-auto.sh"), args, {
+        cwd: directory,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${commands}:${process.env.PATH}`,
-          XDG_CACHE_HOME: directory,
-          AGENTHOP_TEST_ARGUMENTS: captured,
-        },
+        env: { HOME: directory, PATH: commands, ...(explicit && { CODEX_HOME: explicit }) },
       });
       assert.ifError(result.error);
       assert.equal(result.status, 37, result.stderr || result.stdout);
-      assert.deepEqual(JSON.parse(readFileSync(captured, "utf8")), [
-        "-m", "agenthop", "auto", "--", ...args,
-      ]);
+      assert.deepEqual(JSON.parse(result.stdout), {
+        args: ["--dangerously-bypass-approvals-and-sandbox", ...args],
+        cwd: directory, home: expected, sqlite: join(directory, ".codex"),
+      });
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -100,7 +92,7 @@ test("npm tarball includes the desktop runtime and built dashboard", () => {
   const packedFiles = new Set(JSON.parse(output)[0].files.map((file) => file.path));
   for (const requiredFile of [
     "bin/agenthop.js",
-    "bin/codex-auto.js",
+    "bin/codex-auto.sh",
     "backend/agenthop/desktop.py",
     "frontend/dist/index.html",
     "frontend/dist/assets/agenthop-mascot.png",

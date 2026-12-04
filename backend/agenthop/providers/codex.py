@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import filecmp
 import hashlib
 import json
@@ -41,10 +42,6 @@ DEFAULT_REMOVED_MARKER = ".default-removed"
 DEFAULT_ACCOUNT_FILES = ("auth.json", "config.toml", "config.json")
 
 
-class ProbeCancelled(BaseException):
-    """Stop an auto supervisor's provider work without caching an error."""
-
-
 class CodexAdapter(ProviderAdapter):
     id = "codex"
     name = "OpenAI Codex"
@@ -62,8 +59,6 @@ class CodexAdapter(ProviderAdapter):
         self.profile_root = (profile_root or home / ".codex-profiles").expanduser()
         self.binary = binary or shutil.which("codex")
         self.rpc_timeout = rpc_timeout
-        self.cancel_event: threading.Event | None = None
-        self._migration_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._usage_cache: dict[str, UsageModel] = {}
         self._email_cache: dict[str, str] = {}
@@ -127,12 +122,11 @@ class CodexAdapter(ProviderAdapter):
             self._home(name)
             return name
         except (OSError, ValueError, LookupError):
-            profiles = self._profiles()
-            return profiles[0][0] if profiles else ""
+            return "" if self._default_removed() else "default"
 
     def activate(self, account: str) -> None:
         self._home(account)
-        self._ensure_roots()
+        self.prepare_shared_state()
         temporary: str | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -234,8 +228,6 @@ class CodexAdapter(ProviderAdapter):
             self._email_cache.pop(account, None)
 
     def _rpc_call(self, home: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-        if self.cancel_event is not None and self.cancel_event.is_set():
-            raise ProbeCancelled()
         if not self.binary:
             raise RuntimeError("codex executable not found in PATH")
         env = os.environ.copy()
@@ -293,14 +285,10 @@ class CodexAdapter(ProviderAdapter):
             reader.start()
             deadline = time.monotonic() + self.rpc_timeout
             while time.monotonic() < deadline and not {2, 3}.issubset(replies):
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise ProbeCancelled()
                 try:
                     remaining = max(0.0, deadline - time.monotonic())
-                    line = lines.get(timeout=min(0.1, remaining) if self.cancel_event is not None else remaining)
+                    line = lines.get(timeout=remaining)
                 except queue.Empty:
-                    if self.cancel_event is not None:
-                        continue
                     break
                 if line is None:
                     break
@@ -581,19 +569,13 @@ class CodexAdapter(ProviderAdapter):
             )
 
     def account(self, account: str, *, refresh: bool = False) -> AccountModel:
-        """Inspect one profile without refreshing every configured account.
-
-        The auto launcher polls only the active profile between switches.  Keep
-        this operation here rather than teaching callers about profile paths or
-        the app-server protocol.
-        """
+        """Inspect one profile without refreshing every configured account."""
         home = self._home(account)
         return self._inspect(account, home, self._active(), refresh)
 
     def launch_environment(self, account: str) -> dict[str, str]:
-        """Prepare shared state and return the safe environment for Codex."""
+        """Return the Codex environment for a prepared profile."""
         home = self._home(account)
-        self._prepare_shared_state()
         return {
             "CODEX_HOME": str(home),
             "CODEX_SQLITE_HOME": str(self.default_home),
@@ -820,11 +802,54 @@ class CodexAdapter(ProviderAdapter):
         finally:
             temporary.unlink(missing_ok=True)
 
-    def _prepare_shared_state(self) -> None:
-        with self._migration_lock:
-            for _, home in self._profiles():
+    def _share_instructions(self, homes: list[Path]) -> None:
+        shared = self.default_home / "AGENTS.md"
+        if shared.is_symlink() or (shared.exists() and not shared.is_file()):
+            raise RuntimeError(f"expected a regular instructions file: {shared}")
+        original = shared.read_bytes() if shared.is_file() else b""
+        merged = original
+        pending = []
+        for home in homes:
+            if home == self.default_home:
+                continue
+            local = home / "AGENTS.md"
+            if local.is_symlink():
+                if local.resolve() == shared:
+                    continue
+                raise RuntimeError(f"unexpected instructions link: {local}")
+            if local.exists():
+                if not local.is_file():
+                    raise RuntimeError(f"expected a regular instructions file: {local}")
+                content = local.read_bytes().strip(b"\n")
+                if content and b"\n" + content + b"\n" not in b"\n" + merged + b"\n":
+                    if merged:
+                        merged = merged.rstrip(b"\n") + b"\n\n"
+                    merged += content + b"\n"
+            pending.append(local)
+
+        if not shared.exists() or merged != original:
+            with tempfile.TemporaryDirectory(dir=self.default_home) as directory:
+                temporary = Path(directory) / shared.name
+                temporary.touch(mode=0o600)
+                temporary.write_bytes(merged)
+                temporary.replace(shared)
+        for local in pending:
+            with tempfile.TemporaryDirectory(dir=local.parent) as directory:
+                link = Path(directory) / local.name
+                link.symlink_to(shared)
+                link.replace(local)
+
+    def prepare_shared_state(self) -> None:
+        self._ensure_roots()
+        lock_path = self.profile_root / ".agenthop-sync.lock"
+        lock_descriptor = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_descriptor, "wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            homes = [home for _, home in self._profiles()]
+            for home in homes:
                 migrated = self._share_profile_state(home)
                 self._merge_thread_index(home, migrated)
+            self._share_instructions(homes)
 
     def sessions(self) -> list[SessionModel]:
         database = self.default_home / "state_5.sqlite"
@@ -871,7 +896,7 @@ class CodexAdapter(ProviderAdapter):
             raise ValueError("sessionId is only valid in resume mode")
         if session_id is not None and not SESSION_RE.fullmatch(session_id):
             raise ValueError("invalid sessionId")
-        self._prepare_shared_state()
+        self.prepare_shared_state()
         executable = self.binary or "codex"
         parts = [
             f"CODEX_HOME={shlex.quote(str(home))}",

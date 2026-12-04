@@ -27,3 +27,20 @@ def test_desktop_honors_packaged_project_root(monkeypatch, tmp_path) -> None:
     command = call.call_args.args[0]
     assert command[1] == str(tmp_path / "backend" / "agenthop" / "desktop.py")
     assert call.call_args.kwargs["env"]["AGENTHOP_PROJECT_ROOT"] == str(tmp_path)
+
+
+def test_switch_resumes_exact_thread_using_shared_index(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = tmp_path / ".codex-profiles" / "account-02"
+    home.mkdir(parents=True)
+    with (
+        patch("agenthop.providers.codex.shutil.which", return_value="/usr/bin/codex"),
+        patch("agenthop.cli.os.execvpe") as launch,
+    ):
+        assert cli.main(["switch", "account-02", "--resume", "thread-42"]) == 0
+    binary, arguments, environment = launch.call_args.args
+    assert binary == "/usr/bin/codex"
+    assert arguments == [binary, "resume", "thread-42"]
+    assert environment["CODEX_HOME"] == str(home)
+    assert environment["CODEX_SQLITE_HOME"] == str(tmp_path / ".codex")
+    assert (home.parent / ".active").read_text() == "account-02\n"

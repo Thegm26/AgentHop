@@ -65,6 +65,22 @@ def test_activation_is_atomic_and_validated(adapter: CodexAdapter) -> None:
         adapter.activate("../escape")
 
 
+def test_sync_preserves_distinct_instructions_and_links_new_profiles(adapter: CodexAdapter) -> None:
+    shared = adapter.default_home / "AGENTS.md"
+    shared.write_text("# Shared instructions\n")
+    first = add_profile(adapter, "account-01") / "AGENTS.md"
+    second = add_profile(adapter, "account-02") / "AGENTS.md"
+    first.write_text("# Existing profile instructions\n")
+    adapter.prepare_shared_state()
+    adapter.prepare_shared_state()
+    assert shared.read_text() == "# Shared instructions\n\n# Existing profile instructions\n"
+    for local in (first, second):
+        assert local.is_symlink()
+        assert local.resolve() == shared
+    shared.write_text("# Updated instructions\n")
+    assert first.read_text() == second.read_text() == shared.read_text()
+
+
 def test_onboard_creates_private_profile_and_returns_portable_login_command(
     adapter: CodexAdapter,
 ) -> None:

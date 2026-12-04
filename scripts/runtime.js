@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,8 +26,8 @@ export function parseInvocation(args) {
   if (args[0] === "desktop") {
     return { mode: "desktop", args: args.slice(1) };
   }
-  if (args[0] === "auto") {
-    return { mode: "auto", args: args.slice(1) };
+  if (args[0] === "switch" || args[0] === "sync") {
+    return { mode: args[0], args: args.slice(1) };
   }
   return { mode: "desktop", args };
 }
@@ -45,7 +45,8 @@ function fail(message) {
 function printHelp() {
   console.log(`Usage: agenthop [desktop] [--port PORT]
        agenthop api [--host HOST] [--port PORT]
-       agenthop auto [--poll-interval SECONDS] [--continue-prompt TEXT] [-- CODEX_ARGS...]
+       agenthop switch ACCOUNT [--resume SESSION_ID]
+       agenthop sync
 
 Start the AgentHop Linux system-tray application, or its loopback-only API.
 The first run creates a private Python runtime in $XDG_CACHE_HOME/agenthop.
@@ -134,12 +135,25 @@ function ensureRuntime(root, version, environment) {
 
 export function runLauncher(args, environment = process.env) {
   const root = packageRoot();
+  // Support existing shell wrappers that forward Codex arguments after --.
+  if (args[0] === "auto") {
+    if (args[1] !== "--") {
+      return fail("Use agenthop switch ACCOUNT to select an account, then run codex-auto.");
+    }
+    const child = spawnSync(join(root, "bin", "codex-auto.sh"), args.slice(2), {
+      env: environment,
+      stdio: "inherit",
+    });
+    if (child.error) return fail(child.error.message);
+    return child.status ?? (child.signal === "SIGINT" ? 130 : 1);
+  }
   const metadata = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  if (args[0] !== "auto" && (args.includes("--help") || args.includes("-h"))) {
+  const invocation = parseInvocation(args);
+  if (invocation.mode === "desktop" && (args.includes("--help") || args.includes("-h"))) {
     printHelp();
     return 0;
   }
-  if (args[0] !== "auto" && (args.includes("--version") || args.includes("-v"))) {
+  if (invocation.mode === "desktop" && (args.includes("--version") || args.includes("-v"))) {
     console.log(metadata.version);
     return 0;
   }
@@ -152,7 +166,6 @@ export function runLauncher(args, environment = process.env) {
     );
   }
 
-  const invocation = parseInvocation(args);
   if (invocation.mode === "desktop") {
     const desktopError = ensureDesktopLibraries();
     if (desktopError) {
@@ -166,11 +179,9 @@ export function runLauncher(args, environment = process.env) {
   const pythonArguments =
     invocation.mode === "api"
       ? ["-m", "agenthop", ...invocation.args]
-      : invocation.mode === "auto"
-        ? ["-m", "agenthop", "auto", ...invocation.args]
-        : ["-m", "agenthop", "desktop", ...invocation.args];
+      : ["-m", "agenthop", invocation.mode, ...invocation.args];
   const options = {
-    cwd: root,
+    cwd: invocation.mode === "switch" ? process.cwd() : root,
     env: {
       ...environment,
       AGENTHOP_PROJECT_ROOT: root,
@@ -178,30 +189,9 @@ export function runLauncher(args, environment = process.env) {
     },
     stdio: "inherit",
   };
-  if (invocation.mode === "auto") {
-    return new Promise((resolve) => {
-      const child = spawn(runtime.runtimePython, pythonArguments, options);
-      let interrupted = false;
-      const interrupt = () => {
-        // Foreground group Ctrl-C also reaches Python directly. Its handler
-        // tolerates this duplicate; a direct signal to Node is forwarded too.
-        if (!interrupted) child.kill("SIGINT");
-        interrupted = true;
-      };
-      process.on("SIGINT", interrupt);
-      child.once("error", (error) => {
-        process.removeListener("SIGINT", interrupt);
-        resolve(fail(`AgentHop could not start: ${error.message}`));
-      });
-      child.once("close", (code, signal) => {
-        process.removeListener("SIGINT", interrupt);
-        resolve(interrupted || signal === "SIGINT" ? 130 : code ?? 1);
-      });
-    });
-  }
   const child = spawnSync(runtime.runtimePython, pythonArguments, options);
   if (child.error) {
     return fail(`AgentHop could not start: ${child.error.message}`);
   }
-  return child.status ?? 1;
+  return child.status ?? (child.signal === "SIGINT" ? 130 : 1);
 }

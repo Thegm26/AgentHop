@@ -8,7 +8,7 @@ import sys
 
 import uvicorn
 
-from agenthop import auto
+from agenthop.providers.codex import CodexAdapter, SESSION_RE
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,7 +30,10 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands = parser.add_subparsers(dest="command")
     desktop = subcommands.add_parser("desktop", help="open the Linux desktop application")
     desktop.add_argument("--port", type=int, default=0, help="loopback port (0 chooses one)")
-    auto.add_parser(subcommands)
+    switch = subcommands.add_parser("switch", help="select a Codex account")
+    switch.add_argument("account")
+    switch.add_argument("--resume", metavar="SESSION_ID", help="reopen a shared Codex session")
+    subcommands.add_parser("sync", help="share Codex sessions and AGENTS.md across profiles")
     return parser
 
 
@@ -52,10 +55,24 @@ def main(argv: list[str] | None = None) -> int:
             "AGENTHOP_DESKTOP_PORT": str(args.port),
         }
         return subprocess.call(["/usr/bin/python3", str(shell)], env=environment)
-    if args.command == "auto":
+    if args.command in {"switch", "sync"}:
+        adapter = CodexAdapter()
         try:
-            return auto.run(args)
-        except ValueError as exc:
+            if args.command == "sync":
+                adapter.prepare_shared_state()
+                return 0
+            session = args.resume
+            if session is not None and not SESSION_RE.fullmatch(session):
+                raise ValueError("invalid session ID")
+            if session and not adapter.binary:
+                raise RuntimeError("codex executable not found in PATH")
+            adapter.activate(args.account)
+            if session:
+                home = adapter.launch_environment(args.account)
+                os.execvpe(adapter.binary, [adapter.binary, "resume", session], os.environ | home)
+            print(f"Active Codex account: {args.account}")
+            return 0
+        except (ValueError, LookupError, OSError, RuntimeError) as exc:
             build_parser().error(str(exc))
     if not 1 <= args.port <= 65535:
         build_parser().error("--port must be between 1 and 65535")
