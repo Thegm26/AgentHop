@@ -1,0 +1,18 @@
+[Unit]
+Description=Private AgentHop dashboard for Tailscale
+After=network.target
+
+[Service]
+WorkingDirectory=%h/repos/AgentHop
+Environment=AGENTHOP_TAILNET_ORIGIN=https://gm26.tail27b749.ts.net
+Environment=AGENTHOP_TAILNET_OWNER=geomichalakis26@gmail.com
+Environment=AGENTHOP_STANDALONE=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/repos/AgentHop/.venv/bin/python -m uvicorn tailnet_dashboard:app --app-dir scripts --host 127.0.0.1 --port 8794 --no-access-log
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

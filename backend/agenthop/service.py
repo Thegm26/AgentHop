@@ -1,7 +1,29 @@
 from __future__ import annotations
 
-from agenthop.models import ProviderModel, RecommendationModel, StateModel
+from agenthop.models import AccountModel, ProviderModel, RecommendationModel, StateModel
 from agenthop.providers.base import ProviderAdapter
+
+
+def recommend_account(accounts: list[AccountModel]) -> RecommendationModel | None:
+    candidates = [
+        account for account in accounts if account.authenticated and not account.duplicate
+        and (account.usage is None or account.usage.status in {"ready", "close", "critical"})
+    ]
+    if not candidates:
+        return None
+
+    def capacity(account: AccountModel) -> tuple[int, int]:
+        usage = account.usage
+        if usage is None:
+            return (-1, -1)
+        return (
+            -1 if usage.weekly_used is None else 100 - usage.weekly_used,
+            -1 if usage.five_hour_used is None else 100 - usage.five_hour_used,
+        )
+
+    chosen = max(candidates, key=capacity)
+    return RecommendationModel(provider=chosen.provider, account=chosen.id,
+                               reason="available profile" if chosen.usage else "authenticated profile")
 
 
 class AccountService:
@@ -42,39 +64,9 @@ class AccountService:
                 detail = "; ".join(filter(None, [provider.error, *errors]))
                 provider = provider.model_copy(update={"error": detail})
             provider_models.append(provider)
-        candidates = [
-            account
-            for account in accounts
-            if account.authenticated
-            and not account.duplicate
-            and (
-                account.usage is None
-                or account.usage.status in {"ready", "close", "critical"}
-            )
-        ]
-        recommendation = None
-        if candidates:
-
-            def capacity(account):
-                usage = account.usage
-                if usage is None:
-                    return (-1, -1)
-                return (
-                    -1 if usage.weekly_used is None else 100 - usage.weekly_used,
-                    -1 if usage.five_hour_used is None else 100 - usage.five_hour_used,
-                )
-
-            chosen = max(candidates, key=capacity)
-            recommendation = RecommendationModel(
-                provider=chosen.provider,
-                account=chosen.id,
-                reason="available profile"
-                if chosen.usage
-                else "authenticated profile",
-            )
         return StateModel(
             providers=provider_models,
             accounts=accounts,
             sessions=sessions,
-            recommendation=recommendation,
+            recommendation=recommend_account(accounts),
         )

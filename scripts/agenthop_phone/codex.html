@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Codex terminal · AgentHop</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/agenthop/phone.css">
+  <link rel="stylesheet" href="/agenthop/codex/xterm.css">
+  <link rel="stylesheet" href="/agenthop/codex/terminal.css">
+  <script type="module" src="/agenthop/codex/terminal.mjs"></script>
+</head>
+<body class="terminal-page">
+  <main>
+    <header>
+      <div>
+        <a href="/agenthop/">AgentHop</a>
+        <h1>Codex terminal</h1>
+      </div>
+      <button id="reconnect" type="button" disabled>Reconnect</button>
+    </header>
+    <div class="connection">
+      <p id="status" role="status">Connecting…</p>
+      <a id="unlock" href="/" hidden>Open Mail Desk</a>
+    </div>
+    <div id="terminal" aria-label="Codex terminal input and output"></div>
+    <div class="terminal-keys" role="group" aria-label="Terminal keys">
+      <button type="button" data-key="escape" disabled>Esc</button>
+      <button type="button" data-key="tab" disabled>Tab</button>
+      <button type="button" data-key="up" disabled>Up</button>
+      <button type="button" data-key="down" disabled>Down</button>
+      <button type="button" data-key="interrupt" disabled>Ctrl+C</button>
+    </div>
+  </main>
+</body>
+</html>

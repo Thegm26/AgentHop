@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Codex chats · AgentHop</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/agenthop/phone.css">
+  <link rel="stylesheet" href="/agenthop/chat/chat.css">
+  <script type="module" src="/agenthop/chat/chat.mjs"></script>
+</head>
+<body class="chat-page">
+  <aside id="chat-roster" aria-label="Conversations" hidden>
+    <header><h1>Codex chats</h1><a href="/agenthop/">AgentHop</a></header>
+    <button id="new-from-list" type="button">New chat</button>
+    <label class="visually-hidden" for="search">Filter by title, folder, or profile</label>
+    <input id="search" type="search" placeholder="Filter by title, folder, or profile" autocomplete="off">
+    <p id="roster-status" role="status">Loading conversations…</p>
+    <ul id="conversations"></ul>
+  </aside>
+  <main aria-label="Chat">
+    <header class="conversation-header">
+      <a id="back-to-sessions" href="/agenthop/" hidden>Sessions</a>
+      <button id="back" type="button">Chats</button>
+      <div><h2 id="title">Codex</h2><p id="model-name" hidden></p><p id="context"></p></div>
+      <button id="new-chat" type="button" hidden>New chat</button>
+    </header>
+    <div id="timeline" tabindex="0" aria-label="Conversation history">
+      <button id="older" type="button" hidden>Load earlier messages</button>
+      <div id="messages"></div>
+    </div>
+    <form id="composer">
+      <p id="chat-status" role="status"></p>
+      <label class="visually-hidden" for="prompt">Message Codex</label>
+      <textarea id="prompt" rows="2" maxlength="16000" placeholder="Message Codex"></textarea>
+      <div class="compose-actions">
+        <button id="resume-chat" class="primary" type="button" hidden>Resume chat</button>
+        <button id="latest" type="button" hidden>Latest update</button>
+        <button id="run-queue" type="button" hidden>Run queued</button>
+        <button id="stop" type="button" hidden>Stop</button>
+        <button id="send" class="primary" type="submit" disabled>Send</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

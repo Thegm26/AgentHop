@@ -149,10 +149,16 @@ codex-auto resume SESSION_ID
 agenthop switch account-02 --resume SESSION_ID
 ```
 
-Switching prepares the shared session files and thread index, then sets the account
-for future launches. Exit the current Codex terminal before resuming the same
-session with another account. Use `--resume SESSION_ID` to switch and reopen a
+Plain switching sets the account for future launches. Session discovery reads
+the shared index and existing profile indexes directly. Use `agenthop sync` to
+prepare shared files and indexes when setting up a profile.
+
+Exit the current Codex terminal before resuming the same session with another
+account. Use `--resume SESSION_ID` to prepare the shared state and reopen a
 specific thread in one command using Codex's normal permission settings.
+
+See [session visibility across account switches](docs/session-visibility.md)
+for how the private chat discovers, reads, and routes conversations.
 
 `agenthop sync` also merges existing profile instructions into
 `~/.codex/AGENTS.md` and links each profile to that file. Edit the shared file to

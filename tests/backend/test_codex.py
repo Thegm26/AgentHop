@@ -284,6 +284,25 @@ def test_migrates_and_lists_shared_sqlite_sessions(adapter: CodexAdapter) -> Non
     assert rollout == str(adapter.default_home / "sessions/profile.jsonl")
 
 
+def test_switch_keeps_profile_index_and_rollout_in_place(adapter: CodexAdapter) -> None:
+    home = add_profile(adapter, "account-01")
+    local = home / "sessions"
+    local.mkdir()
+    rollout = local / "profile.jsonl"
+    rollout.write_text("existing history")
+    database = home / "state_5.sqlite"
+    create_threads_database(database, [("profile", "Profile", 20, str(rollout))])
+    original = database.read_bytes()
+
+    adapter.activate("account-01")
+
+    assert [session.id for session in adapter.sessions()] == ["profile"]
+    assert database.read_bytes() == original
+    assert not local.is_symlink()
+    assert rollout.read_text() == "existing history"
+    assert not (adapter.default_home / "state_5.sqlite").exists()
+
+
 def test_first_profile_database_seeds_missing_shared_database(
     adapter: CodexAdapter,
 ) -> None:
@@ -293,7 +312,8 @@ def test_first_profile_database_seeds_missing_shared_database(
         [("profile", "Profile", 20, str(home / "sessions/profile.jsonl"))],
     )
 
-    assert adapter.sessions() == []
+    assert [session.id for session in adapter.sessions()] == ["profile"]
+    assert not (adapter.default_home / "state_5.sqlite").exists()
     adapter.command("account-01", "new")
     sessions = adapter.sessions()
 

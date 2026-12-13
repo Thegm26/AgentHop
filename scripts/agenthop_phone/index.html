@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Codex sessions · AgentHop</title>
+  <link rel="stylesheet" href="/agenthop/phone.css">
+  <script defer src="/agenthop/sessions.js"></script>
+</head>
+<body>
+  <main class="agenthop-home">
+    <header class="board-header">
+      <button id="mobile-session-back" type="button">All sessions</button>
+      <button id="mobile-chat-actions" type="button" aria-expanded="false" hidden>Chat actions</button>
+      <h1 id="sessions-heading">Codex sessions</h1>
+      <div class="board-actions">
+        <details id="account-menu">
+          <summary>Accounts</summary>
+          <div class="account-panel">
+            <ul id="available-accounts" aria-label="Codex accounts"></ul>
+            <button id="refresh-usage" type="button">Refresh usage</button>
+          </div>
+        </details>
+        <button id="new-session" class="primary" type="button">New chat</button>
+      </div>
+    </header>
+    <div class="board-summary">
+      <ul id="account-list" aria-label="Account usage"></ul>
+      <p id="usage-status" class="session-note" role="status"></p>
+      <p id="sessions-status" class="session-note" role="status">Checking the laptop…</p>
+    </div>
+    <ul id="mobile-session-list" aria-label="Codex sessions"></ul>
+    <div id="session-workspace" aria-label="Session panes"></div>
+    <template id="session-pane">
+      <section class="session-pane">
+        <div class="pane-controls">
+          <button class="delete-session" type="button" hidden>Delete chat</button>
+          <span class="pane-state session-note" hidden>Saved</span>
+          <span class="pane-subagents session-note" hidden></span>
+          <button class="switch-session" type="button" disabled>Resume</button>
+          <p class="switch-status session-note" role="status" hidden></p>
+        </div>
+        <iframe class="session-chat-frame" title="Codex conversation" hidden></iframe>
+      </section>
+    </template>
+  </main>
+</body>
+</html>

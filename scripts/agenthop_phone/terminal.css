@@ -1,0 +1,15 @@
+.terminal-page main {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: .55rem;
+  height: 100dvh;
+  max-width: 90rem;
+  padding: .7rem clamp(.55rem, 3vw, 1.4rem);
+}
+.terminal-page header a, .connection a { margin: 0; }
+.terminal-page h1 { font-size: 1.35rem; }
+.connection { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .75rem; }
+.connection p { margin: 0; color: #b7c9d0; font-size: .9rem; }
+#terminal { min-width: 0; min-height: 0; padding: .5rem; border: 1px solid #40545c; border-radius: .55rem; background: #080d11; }
+.terminal-keys { display: flex; flex-wrap: wrap; gap: .3rem; }
+.terminal-keys button { min-width: 44px; }

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account settings · AgentHop</title>
+  <link rel="stylesheet" href="/agenthop/phone.css">
+  <script defer src="/agenthop/phone.js"></script>
+</head>
+<body>
+  <main>
+    <header><h1>Account settings</h1><a href="/agenthop/" target="_top">Codex sessions</a></header>
+    <a id="unlock" href="/" target="_top" hidden>Unlock Mail Desk to manage Codex accounts</a>
+    <div id="account-controls" hidden>
+      <section aria-labelledby="usage-heading">
+        <div class="section-heading"><h2 id="usage-heading">Codex usage</h2><button id="refresh" type="button">Refresh usage</button></div>
+        <dl>
+          <div><dt>Selected profile</dt><dd id="active">Loading…</dd></div>
+          <div><dt>5-hour remaining</dt><dd id="five">—</dd></div>
+          <div><dt>Weekly remaining</dt><dd id="weekly">—</dd></div>
+        </dl>
+      </section>
+      <form id="selection">
+        <label for="profile">Codex profile</label>
+        <select id="profile" required disabled></select>
+        <button id="select" type="submit" disabled>Select profile</button>
+      </form>
+      <section aria-labelledby="terminal-heading">
+        <h2 id="terminal-heading">Profile handoff for tmux 0</h2>
+        <p id="session">Checking the running session…</p>
+        <button id="resume" class="primary" type="button" disabled>Resume and continue</button>
+      </section>
+      <details id="terminal-details">
+        <summary>Terminal details</summary>
+        <p id="terminal-status" role="status"></p>
+        <ul id="terminals" class="terminal-list"></ul>
+      </details>
+    </div>
+    <details>
+      <summary>Terminal access</summary>
+      <a href="/agenthop/codex" target="_top">Open the browser terminal</a>
+      <p>Connect over Tailscale from your SSH app.</p>
+      <pre><code>ssh gm26@100.112.48.58</code></pre>
+      <p>Open the persistent Codex terminal.</p>
+      <pre><code>tmux new -A -s codex-remote 'zsh -ic "command codex-auto"'</code></pre>
+    </details>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

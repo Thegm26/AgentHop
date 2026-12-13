@@ -25,6 +25,7 @@ from agenthop.providers.base import (
     ProviderAdapter,
     UnknownAccountError,
 )
+from agenthop.session_index import indexed_threads
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
@@ -126,7 +127,6 @@ class CodexAdapter(ProviderAdapter):
 
     def activate(self, account: str) -> None:
         self._home(account)
-        self.prepare_shared_state()
         temporary: str | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -852,39 +852,24 @@ class CodexAdapter(ProviderAdapter):
             self._share_instructions(homes)
 
     def sessions(self) -> list[SessionModel]:
-        database = self.default_home / "state_5.sqlite"
-        if not database.is_file():
-            return []
-        if database.is_symlink():
-            raise RuntimeError("Codex session database must not be a symbolic link")
         try:
-            uri = database.resolve().as_uri() + "?mode=ro"
-            with sqlite3.connect(uri, uri=True, timeout=2) as connection:
-                columns = {
-                    row[1] for row in connection.execute("PRAGMA table_info(threads)")
-                }
-                if "id" not in columns:
-                    return []
-                title = "title" if "title" in columns else "NULL"
-                updated = "updated_at" if "updated_at" in columns else "NULL"
-                order = "updated_at DESC" if "updated_at" in columns else "rowid DESC"
-                rows = connection.execute(
-                    f"SELECT id, {title}, {updated} FROM threads ORDER BY {order} LIMIT 100"
-                ).fetchall()
-            sessions = []
-            for thread_id, title_value, updated_at in rows:
+            sessions = {}
+            for _, row in indexed_threads(self.default_home, self.profile_root):
+                thread_id = row["id"]
                 if not isinstance(thread_id, str) or not SESSION_RE.fullmatch(
                     thread_id
                 ):
                     continue
+                if thread_id in sessions:
+                    continue
+                title_value = row["name"] or row["title"] or row["preview"]
+                updated_at = row["updated_at"]
                 title = title_value[:500] if isinstance(title_value, str) else None
                 updated = updated_at if isinstance(updated_at, int) else None
-                sessions.append(
-                    SessionModel(
-                        provider=self.id, id=thread_id, title=title, updatedAt=updated
-                    )
+                sessions[thread_id] = SessionModel(
+                    provider=self.id, id=thread_id, title=title, updatedAt=updated
                 )
-            return sessions
+            return sorted(sessions.values(), key=lambda session: session.updated_at or 0, reverse=True)
         except sqlite3.Error as exc:
             raise RuntimeError(f"failed to read Codex sessions: {exc}") from exc
 

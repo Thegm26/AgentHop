@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("invalid session ID")
             if session and not adapter.binary:
                 raise RuntimeError("codex executable not found in PATH")
+            if session:
+                adapter.prepare_shared_state()
             adapter.activate(args.account)
             if session:
                 home = adapter.launch_environment(args.account)
