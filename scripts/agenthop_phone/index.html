@@ -11,29 +11,37 @@
   <main class="agenthop-home">
     <header class="board-header">
       <button id="mobile-session-back" type="button">All sessions</button>
-      <button id="mobile-chat-actions" type="button" aria-expanded="false" hidden>Chat actions</button>
+      <button id="mobile-chat-actions" type="button" aria-expanded="false" aria-controls="board-actions">Actions</button>
       <h1 id="sessions-heading">Codex sessions</h1>
-      <div class="board-actions">
-        <details id="account-menu">
-          <summary>Accounts</summary>
-          <div class="account-panel">
-            <ul id="available-accounts" aria-label="Codex accounts"></ul>
-            <button id="refresh-usage" type="button">Refresh usage</button>
-          </div>
-        </details>
-        <button id="new-session" class="primary" type="button">New chat</button>
-      </div>
     </header>
-    <div class="board-summary">
-      <ul id="account-list" aria-label="Account usage"></ul>
+    <aside class="board-actions" id="board-actions" aria-label="Workspace controls">
+      <button id="new-session" class="primary" type="button">New chat</button>
+      <button id="desktop-controls" type="button" disabled>Black out &amp; lock input</button>
+      <p id="desktop-status" class="session-note" role="status" hidden></p>
+      <details id="account-menu">
+        <summary>Accounts</summary>
+        <div class="account-panel">
+          <ul id="available-accounts" aria-label="Codex accounts"></ul>
+          <button id="refresh-usage" type="button">Refresh usage</button>
+        </div>
+      </details>
       <p id="usage-status" class="session-note" role="status"></p>
-      <p id="sessions-status" class="session-note" role="status">Checking the laptop…</p>
-    </div>
+      <button id="resume-all" type="button" disabled>Resume all</button>
+      <p id="resume-all-status" class="session-note" role="status"></p>
+      <details id="board-archive">
+        <summary>Archived</summary>
+        <ul id="board-archived-chats"></ul>
+        <p id="board-archive-empty" class="session-note">No archived conversations.</p>
+        <p id="board-archive-status" role="status" class="session-note"></p>
+      </details>
+    </aside>
+    <p id="sessions-status" class="board-summary session-note" role="status">Checking the laptop…</p>
     <ul id="mobile-session-list" aria-label="Codex sessions"></ul>
     <div id="session-workspace" aria-label="Session panes"></div>
     <template id="session-pane">
       <section class="session-pane">
         <div class="pane-controls">
+          <button class="archive-session" type="button" hidden>Archive chat</button>
           <button class="delete-session" type="button" hidden>Delete chat</button>
           <span class="pane-state session-note" hidden>Saved</span>
           <span class="pane-subagents session-note" hidden></span>

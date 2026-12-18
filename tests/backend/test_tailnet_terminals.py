@@ -28,6 +28,46 @@ def dashboard(monkeypatch):
     return dashboard
 
 
+def test_desktop_controls_use_owner_origin_and_explicit_actions(monkeypatch, dashboard):
+    monkeypatch.setattr(dashboard, "STANDALONE", True)
+    calls = []
+
+    def desktop(action):
+        calls.append(action)
+        return {"hidden": action == "hide"}
+
+    monkeypatch.setattr(dashboard, "desktop_controls", desktop)
+    client = TestClient(dashboard.app)
+    path = "/api/desktop-controls"
+    owner = {"Tailscale-User-Login": "owner@example.test"}
+    headers = {**owner, "Origin": "https://laptop.example.test"}
+    assert client.get(path).status_code == 403
+    assert client.post(path, headers=owner, json={"action": "hide"}).status_code == 403
+    assert client.post(path, headers=headers, json={"action": ["hide"]}).status_code == 400
+    assert client.get(path, headers=owner).json() == {"hidden": False}
+    assert client.post(path, headers=headers, json={"action": "hide"}).json() == {"hidden": True}
+    assert client.post(path, headers=headers, json={"action": "restore"}).json() == {"hidden": False}
+    monkeypatch.setattr(dashboard, "STANDALONE", False)
+    assert client.get(path, headers={**owner, "Cookie": "legacy=1"}).status_code == 401
+    assert calls == [None, "hide", "restore"]
+
+
+def test_desktop_input_inventory_includes_disabled_floating_devices(monkeypatch, dashboard):
+    import desktop_controls
+
+    def run(*args, env):
+        if args == ("xinput", "list", "--id-only"):
+            return "4\n∼ 17\n"
+        if args[-1] == "4":
+            return "Device 'Virtual core XTEST pointer':\n\tDevice Enabled (200):\t1\n"
+        assert args == ("xinput", "list-props", "17")
+        return ('Device \'AT keyboard\':\n\tDevice Enabled (200):\t0\n'
+                '\tDevice Node (350):\t"/dev/input/event4"\n')
+
+    monkeypatch.setattr(desktop_controls, "_run", run)
+    assert desktop_controls._devices({}) == {"17": ("Device 'AT keyboard':", "/dev/input/event4", False)}
+
+
 def test_terminal_inventory_requires_both_logins(monkeypatch, dashboard):
     rows = [{"pid": 24, "tty": "/dev/pts/2", "cwd": "/home/me",
              "pane": "codex:0.0", "attach": "tmux attach-session -t %2"}]
@@ -107,7 +147,8 @@ def test_standalone_resume_uses_tailnet_owner_and_origin(monkeypatch, dashboard)
     monkeypatch.setattr(dashboard, "codex_adapter", lambda: None)
     launched = []
 
-    async def resume(adapter, thread_id, account):
+    async def resume(adapter, thread_id, account, *, fork_request=None):
+        assert fork_request is None
         launched.append((thread_id, account))
         return {"status": "launched"}
 
@@ -157,6 +198,7 @@ def test_delete_requires_owner_origin_confirmation_and_idle_thread(monkeypatch, 
     assert client.post(path, json={"confirm": OLD_THREAD}).status_code == 403
     assert client.post(path, headers={**owner, "Origin": "https://wrong.example"}, json={"confirm": OLD_THREAD}).status_code == 403
     assert client.post(path, headers=owner, json={"confirm": SHARED_THREAD}).status_code == 400
+    assert client.post(path, headers=owner, json={"confirm": OLD_THREAD, "forks": [SHARED_THREAD]}).status_code == 400
     assert client.post(path, headers=owner, json={"confirm": OLD_THREAD}).status_code == 409
     assert actions == []
     status["type"] = "idle"
@@ -229,6 +271,8 @@ def test_standalone_account_selection_validates_and_only_sets_active_profile(mon
 
 
 def test_board_resume_requires_terminal_unlock_and_shared_unowned_session(tmp_path, monkeypatch, dashboard):
+    from contextlib import asynccontextmanager
+
     import session_resume as handoff
 
     account = SimpleNamespace(active=True, authenticated=True)
@@ -237,13 +281,42 @@ def test_board_resume_requires_terminal_unlock_and_shared_unowned_session(tmp_pa
     row = {"shared": True, "archived": False, "cwd": str(tmp_path)}
     servers = []
     launched = []
+    calls = []
+    receipts = {}
+    source_status = {"type": "active"}
 
     async def discover(*, force=False):
         return servers
 
+    async def profile_daemon(home):
+        return SimpleNamespace(path=home / "target.sock")
+
+    @asynccontextmanager
+    async def connect(path):
+        async def rpc(method, **params):
+            calls.append((path.name, method, params["threadId"]))
+            if method == "thread/read":
+                return {"thread": {"status": source_status}}
+            if method == "thread/fork":
+                assert params["deferGoalContinuation"] is True
+                return {"thread": {"id": SHARED_THREAD}}
+            assert method == "turn/start" and params["input"][0]["text"] == "Continue"
+
+        yield SimpleNamespace(request=rpc), path.parent if path.name == "target.sock" else tmp_path / "account-a"
+
+    def receipt(key, request_id, *, action, receipt=None):
+        if action == "begin":
+            return receipts.get((key, request_id))
+        if action == "confirmed":
+            receipts[key, request_id] = dict(receipt)
+
     monkeypatch.setattr(dashboard, "codex_adapter", lambda: adapter)
     monkeypatch.setattr(handoff.engine, "RUNTIME", tmp_path)
+    monkeypatch.setattr(handoff.engine, "CHAT_ARCHIVE", tmp_path / "archive")
     monkeypatch.setattr(handoff.engine.chat, "discover", discover)
+    monkeypatch.setattr(handoff.engine.chat, "profile_daemon", profile_daemon)
+    monkeypatch.setattr(handoff.engine, "connect", connect)
+    monkeypatch.setattr(handoff.engine, "submission_receipt", receipt)
     monkeypatch.setattr(handoff.engine, "saved_threads", lambda thread_id: {OLD_THREAD: row})
     monkeypatch.setattr(handoff.engine, "writer_locked", lambda _: False)
     monkeypatch.setattr(handoff, "launch", lambda *args: launched.append(args))
@@ -263,6 +336,25 @@ def test_board_resume_requires_terminal_unlock_and_shared_unowned_session(tmp_pa
     servers.append(SimpleNamespace(threads={OLD_THREAD}, home=tmp_path / "account-a", path=tmp_path / "a.sock"))
     locked = client.post(path, headers=paired, json=payload)
     assert locked.status_code == 409 and "open on account-a" in locked.text
+    assert locked.json()["canFork"] is True and calls == []
+    copy_payload = {**payload, "forkRequest": "01911111-1234-7123-8123-123456789ade"}
+    assert client.post(path, headers=paired, json={**payload, "forkRequest": "bad"}).status_code == 400
+    assert client.post(path, headers=paired, json=copy_payload).status_code == 409
+    assert calls == [("a.sock", "thread/read", OLD_THREAD)]
+    assert not handoff.engine.is_chat_archived(OLD_THREAD)
+    source_status["type"] = "systemError"
+    calls.clear()
+    copied = client.post(path, headers=paired, json=copy_payload)
+    assert copied.status_code == 202
+    assert copied.json() == {"session": SHARED_THREAD, "account": "account-b", "status": "forked_started"}
+    assert handoff.engine.is_chat_archived(OLD_THREAD)
+    assert not handoff.engine.is_chat_archived(SHARED_THREAD)
+    assert client.post(path, headers=paired, json=copy_payload).json() == copied.json()
+    assert client.post(path, headers=paired, json={
+        **copy_payload, "forkRequest": "01911111-1234-7123-8123-123456789adf",
+    }).status_code == 409
+    assert calls == [("a.sock", "thread/read", OLD_THREAD), ("target.sock", "thread/fork", OLD_THREAD),
+                     ("target.sock", "turn/start", SHARED_THREAD)]
     servers[0].home = tmp_path / "account-b"
     connected = client.post(path, headers=paired, json=payload)
     assert connected.status_code == 200 and connected.json()["status"] == "connected"
@@ -304,9 +396,10 @@ def test_session_overview_merges_profiles_and_nested_agents(tmp_path, monkeypatc
         return [overview.engine.Daemon(tmp_path / "allowed.sock", account_b, frozenset({OLD_THREAD, agent_id, nested_id})),
                 overview.engine.Daemon(tmp_path / "other.sock", tmp_path / "outside", frozenset({SHARED_THREAD}))]
 
-    async def metadata(server):
+    async def metadata(server, *, include_agent_errors=False):
+        assert include_agent_errors
         return {OLD_THREAD: {"status": {"type": "idle"}},
-                agent_id: {"status": {"type": "active"}},
+                agent_id: {"status": {"type": "systemError"}, "usage_limit_exceeded": True},
                 nested_id: {"parentThreadId": agent_id, "agentNickname": "Nested",
                             "status": {"type": "active", "activeFlags": ["waitingOnUserInput"]}}}
 
@@ -317,12 +410,13 @@ def test_session_overview_merges_profiles_and_nested_agents(tmp_path, monkeypatc
     terminal = {"profile": "account-a", "pid": 24, "threads": [], "attach": "private-terminal-command",
                 "last_requested_thread": OLD_THREAD}
     stale_terminal = {"profile": "account-a", "pid": 25, "threads": [], "last_requested_thread": SHARED_THREAD}
+    agent_terminal = {"profile": "account-b", "pid": 26, "threads": [agent_id], "last_requested_thread": None}
     monkeypatch.setattr(overview.engine, "SHARED", shared)
     monkeypatch.setattr(overview.engine, "PROFILES", profiles)
     monkeypatch.setattr(overview.engine.chat, "discover", discover)
     monkeypatch.setattr(overview.engine, "loaded_metadata", metadata)
     monkeypatch.setattr(overview, "live_previews", previews)
-    monkeypatch.setattr(overview, "terminal_inventory", lambda homes: [terminal, stale_terminal])
+    monkeypatch.setattr(overview, "terminal_inventory", lambda homes: [terminal, stale_terminal, agent_terminal])
     client = TestClient(dashboard.app)
     path = "/api/session-overview"
     owner = {"Tailscale-User-Login": "owner@example.test"}
@@ -333,14 +427,15 @@ def test_session_overview_merges_profiles_and_nested_agents(tmp_path, monkeypatc
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     inventory = response.json()
-    assert inventory["terminal_counts"] == [{"profile": "account-a", "count": 2}]
+    assert inventory["terminal_counts"] == [{"profile": "account-a", "count": 2}, {"profile": "account-b", "count": 1}]
     assert inventory["unlinked_terminals"] == [{"pid": 24, "tty": None, "profile": "account-a", "last_requested_thread": OLD_THREAD}]
     rows = {row["id"]: row for row in inventory["threads"]}
     assert set(rows) == {OLD_THREAD, agent_id, nested_id}
     assert rows[OLD_THREAD]["profiles"] == ["account-a"]
     assert rows[OLD_THREAD]["live_profiles"] == ["account-b"]
     assert rows[OLD_THREAD]["preview"] == "Codex: Recent update"
-    assert (rows[agent_id]["parent"], rows[agent_id]["state"]) == (OLD_THREAD, "running")
+    assert (rows[agent_id]["parent"], rows[agent_id]["state"]) == (OLD_THREAD, "error")
+    assert rows[agent_id]["usage_limit_exceeded"] is True
     assert (rows[nested_id]["parent"], rows[nested_id]["state"]) == (agent_id, "waiting")
     assert "account-id-a" not in response.text
     assert "private-terminal-command" not in response.text
@@ -351,7 +446,8 @@ def test_chat_send_requires_only_owner_and_origin(monkeypatch, dashboard):
     message_id = "01911111-1234-7123-8123-123456789def"
     sent = []
 
-    async def send(target, text, request_id):
+    async def send(target, text, request_id, submission):
+        assert not submission.cancelled
         sent.append((target, text, request_id))
         return {"queued": "test-receipt"}
 
@@ -380,6 +476,179 @@ def test_chat_submission_receipt_blocks_uncertain_retries(tmp_path, monkeypatch,
         engine.submission_receipt("thread", "request", action="begin")
     engine.submission_receipt("thread", "request", action="confirmed", receipt=receipt)
     assert engine.submission_receipt("thread", "request", action="begin") == receipt
+
+
+def test_automatic_title_appears_in_agenthop_after_four_messages(tmp_path, monkeypatch, dashboard):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from session_control import engine
+
+    chat = engine.Chat()
+    server = engine.Daemon(tmp_path / "codex.sock", tmp_path, frozenset({OLD_THREAD}))
+    thread = {"id": OLD_THREAD, "preview": "Help with this", "status": {"type": "idle"}}
+    entries = [
+        {"type": "userMessage", "content": [{"type": "text", "text": "Add invoices to the dashboard"}]},
+        {"type": "agentMessage", "text": "Which invoice field should be searchable?"},
+        {"type": "userMessage", "content": [{"type": "text", "text": "Search by invoice number"}]},
+        {"type": "agentMessage", "text": "Checking the project", "phase": "commentary"},
+        {"type": "commandExecution", "command": "ls"},
+    ]
+    sent = []
+    title_requests = []
+
+    class Client:
+        async def request(self, method, **params):
+            if method == "thread/read":
+                return {"thread": thread.copy()}
+            if method == "thread/items/list":
+                return {"data": [{"item": {"id": str(index), **item}}
+                                 for index, item in reversed(list(enumerate(entries)))], "nextCursor": None}
+            if method == "thread/queue/list":
+                return {"data": []}
+            assert method == "thread/name/set"
+            thread["name"] = params["name"]
+            sent.append(thread["name"])
+            return {}
+
+    @asynccontextmanager
+    async def connect(path):
+        assert path == server.path
+        yield Client(), server.home
+
+    async def discover(*, force=False):
+        return [server]
+
+    async def metadata(server):
+        return {OLD_THREAD: thread.copy()}
+
+    async def model(message, context, profile, instructions, field):
+        title_requests.append(message)
+        assert profile == server.home and field == "title"
+        assert len(context) == 4
+        assert [item["role"] for item in context] == ["user", "assistant", "user", "assistant"]
+        assert "invoice number" in context[2]["text"]
+        return "Invoice Number Search Dashboard Extra"
+
+    monkeypatch.setattr(dashboard, "chat", chat)
+    monkeypatch.setattr(chat, "discover", discover)
+    monkeypatch.setattr(engine, "RUNTIME", tmp_path)
+    monkeypatch.setattr(engine, "CHAT_ARCHIVE", tmp_path / "archive")
+    monkeypatch.setattr(engine, "saved_threads", lambda thread_id=None: {})
+    monkeypatch.setattr(engine, "embedded_profiles", dict)
+    monkeypatch.setattr(engine, "archived_chat_ids", set)
+    monkeypatch.setattr(engine, "loaded_metadata", metadata)
+    monkeypatch.setattr(engine, "connect", connect)
+    monkeypatch.setattr("prompt_refinement.isolated_text", model)
+    owner = {"Tailscale-User-Login": "owner@example.test"}
+    path = f"/chat/api/threads/{OLD_THREAD}"
+
+    with TestClient(dashboard.app) as client:
+        assert client.get(path, headers=owner).json()["title"] == "Help with this"
+        assert not chat.title_jobs and not sent
+        entries.append({"type": "agentMessage", "text": "Invoice number search is ready", "phase": "final_answer"})
+        client.get(path, headers=owner).raise_for_status()
+
+        async def finish_title():
+            await asyncio.gather(*chat.title_jobs.values())
+
+        client.portal.call(finish_title)
+        assert client.get(path, headers=owner).json()["title"] == "Invoice Number Search Dashboard"
+        assert client.get("/chat/api/threads", headers=owner).json()["threads"][0]["title"] == sent[0]
+        assert sent == ["Invoice Number Search Dashboard"]
+
+        # A fresh service won't title the thread again, even if Codex clears its name.
+        restarted = engine.Chat()
+        monkeypatch.setattr(restarted, "discover", discover)
+        monkeypatch.setattr(dashboard, "chat", restarted)
+        thread.pop("name")
+        client.get(path, headers=owner).raise_for_status()
+
+        async def finish_restarted_title():
+            await asyncio.gather(*restarted.title_jobs.values())
+
+        client.portal.call(finish_restarted_title)
+        assert OLD_THREAD in restarted.titled
+        assert len(sent) == len(title_requests) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_controller_queues_followups_and_runs_them_in_order(tmp_path, monkeypatch, dashboard, restart):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from session_control import CHAT_STYLE, SessionControl, engine
+
+    async def scenario():
+        control = SessionControl()
+        control.new_threads.add(OLD_THREAD)
+        turns = []
+        gates = [asyncio.Event() for _ in range(3)]
+        started = asyncio.Queue()
+
+        class Client:
+            async def request(self, method, **params):
+                if method == "thread/read":
+                    return {"thread": {"status": {"type": "idle"}}}
+                if method == "thread/resume":
+                    return {"model": "gpt-6.3-astra"}
+                assert method == "turn/start"
+                assert params["model"] == "gpt-6.2-sol"
+                assert params["effort"] == "medium"
+                assert params["additionalContext"] == {
+                    "agenthop-chat-style": {"kind": "application", "value": CHAT_STYLE},
+                }
+                turns.append(params["input"][0]["text"])
+                return {"turn": {"id": str(len(turns) - 1)}}
+
+        @asynccontextmanager
+        async def connect(path):
+            yield Client(), None
+
+        async def route(thread_id, *, writing):
+            return SimpleNamespace(path="test", home=tmp_path), None, "live"
+
+        async def follow(client, thread_id, turn_id):
+            await started.put(turn_id)
+            await gates[int(turn_id)].wait()
+
+        async def refine(message, context, profile):
+            return "Refined " + message
+
+        monkeypatch.setattr(engine, "RUNTIME", tmp_path)
+        from prompt_refinement import Refinement
+        monkeypatch.setattr(engine, "refinement", Refinement())
+        monkeypatch.setattr(engine, "refinement_context", lambda thread_id: [thread_id])
+        monkeypatch.setattr("prompt_refinement.model_request", refine)
+        monkeypatch.setattr(engine, "connect", connect)
+        monkeypatch.setattr(engine.chat, "route", route)
+        monkeypatch.setattr(SessionControl, "follow", lambda self, *args: follow(*args))
+        assert (await control.send(OLD_THREAD, "first", "one"))["turn"] == "0"
+        assert await started.get() == "0"
+        assert await control.send(OLD_THREAD, "second", "two") == {"queued": "two"}
+        assert await control.send(OLD_THREAD, "second retry", "two") == {"queued": "two"}
+        assert await control.send(OLD_THREAD, "third", "three") == {"queued": "three"}
+        assert [row["id"] for row in SessionControl().pending(OLD_THREAD)] == ["two", "three"]
+        assert turns == ["Refined first"]
+        if restart:
+            await control.shutdown()
+            control = SessionControl()
+            control.new_threads.add(OLD_THREAD)
+            control.recover()
+        gates[0].set()
+        assert await started.get() == "1"
+        assert [row["id"] for row in control.pending(OLD_THREAD)] == ["three"]
+        gates[1].set()
+        assert await started.get() == "2"
+        task = control.jobs[OLD_THREAD][2]
+        gates[2].set()
+        await task
+        assert turns == ["Refined first", "Refined second", "Refined third"]
+        assert not control.pending(OLD_THREAD)
+        assert await control.send(OLD_THREAD, "second retry", "two") == {"queued": "two"}
+        assert not control.jobs
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 def test_chat_reads_previous_profile_after_switch(tmp_path, monkeypatch, dashboard):
@@ -444,6 +713,66 @@ def test_chat_reads_previous_profile_after_switch(tmp_path, monkeypatch, dashboa
     assert client.get(f"{base}/{OLD_THREAD}", headers=authority).status_code == 404
 
 
+def test_archive_chat_preserves_saved_history(tmp_path, monkeypatch, dashboard):
+    engine = importlib.import_module("codex_chat")
+    shared = tmp_path / ".codex"
+    rollout = shared / "sessions/2026/01/02" / f"rollout-2026-01-02T03-04-05-{OLD_THREAD}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    history = "".join(json.dumps({
+        "type": "response_item", "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": f"Message {i}"}]},
+    }) + "\n" for i in range(65)).encode()
+    rollout.write_bytes(history)
+    with sqlite3.connect(shared / "state_5.sqlite") as db:
+        db.execute("""CREATE TABLE threads (id TEXT, title TEXT, updated_at INTEGER,
+                    rollout_path TEXT, archived INTEGER)""")
+        db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", (OLD_THREAD, "Archive this", 15, str(rollout), 0))
+    monkeypatch.setattr(engine, "SHARED", shared)
+    monkeypatch.setattr(engine, "PROFILES", tmp_path / "profiles")
+    monkeypatch.setattr(engine, "CHAT_ARCHIVE", tmp_path / "agenthop/archive")
+    monkeypatch.setattr(engine, "embedded_profiles", lambda: {})
+    monkeypatch.setattr(engine, "writer_locked", lambda _: False)
+    overview = importlib.import_module("session_overview")
+    monkeypatch.setattr(overview, "terminal_inventory", lambda _: [])
+
+    async def no_daemons(*, force=False):
+        return []
+
+    monkeypatch.setattr(engine.chat, "discover", no_daemons)
+    owner = {"Tailscale-User-Login": "owner@example.test"}
+    authorized = {**owner, "Origin": "https://laptop.example.test"}
+    client = TestClient(dashboard.app)
+    roster = "/chat/api/threads"
+    chat_path = f"{roster}/{OLD_THREAD}"
+    before = client.get(chat_path, headers=owner).json()
+    assert before["can_archive"]
+    assert not client.get(roster, headers=owner).json()["threads"][0]["archived_in_agenthop"]
+    assert client.post(chat_path + "/archive", headers=owner, json={}).status_code == 403
+    assert client.post(f"{roster}/{SHARED_THREAD}/archive", headers=authorized, json={}).status_code == 404
+    for _ in range(2):
+        assert client.post(chat_path + "/archive", headers=authorized, json={}).json() == {"archived_in_agenthop": True}
+    for path in (roster, "/api/session-overview"):
+        row, = client.get(path, headers=owner).json()["threads"]
+        assert row["id"] == OLD_THREAD and row["archived_in_agenthop"]
+        assert not row["archived"]
+    after = client.get(chat_path, headers=owner).json()
+    assert after == {**before, "archived_in_agenthop": True}
+    older = client.get(chat_path, headers=owner, params={"cursor": after["next"]}).json()
+    assert [item["text"] for item in older["items"] + after["items"]] == [f"Message {i}" for i in range(65)]
+    assert older["next"] is None
+    assert client.post(chat_path + "/unarchive", headers=owner, json={}).status_code == 403
+    assert client.post(f"{roster}/{SHARED_THREAD}/unarchive", headers=authorized, json={}).status_code == 404
+    for _ in range(2):
+        assert client.post(chat_path + "/unarchive", headers=authorized, json={}).json() == {
+            "archived": False, "archived_in_agenthop": False,
+        }
+    for path in (roster, "/api/session-overview"):
+        row, = client.get(path, headers=owner).json()["threads"]
+        assert not row["archived"] and not row["archived_in_agenthop"]
+    assert client.get(chat_path, headers=owner).json() == before
+    assert rollout.read_bytes() == history
+
+
 def test_session_tool_lists_saved_by_default(monkeypatch, dashboard):
     import asyncio
 
@@ -490,7 +819,8 @@ def test_roster_distinguishes_running_waiting_and_open(monkeypatch, dashboard):
 def test_new_chat_can_be_created_with_tailscale_identity_alone(monkeypatch, dashboard):
     result = {"id": "01911111-1234-7123-8123-123456789abc"}
 
-    async def start(message, request_id):
+    async def start(message, request_id, submission):
+        assert not submission.cancelled
         assert message == "List sessions"
         return result
 
@@ -504,6 +834,32 @@ def test_new_chat_can_be_created_with_tailscale_identity_alone(monkeypatch, dash
     payload = {"text": "List sessions", "requestId": result["id"]}
     response = client.post(path, headers={**owner, **origin}, json=payload)
     assert response.status_code == 200 and response.json() == result
+
+
+def test_stop_routes_use_the_draft_request_or_existing_thread(monkeypatch, dashboard):
+    calls = []
+
+    async def stop_submission(thread_id, request_id):
+        calls.append((thread_id, request_id))
+        return {"cancelled": True}
+
+    async def stop(thread_id):
+        calls.append((thread_id, None))
+        return {"ok": True}
+
+    monkeypatch.setattr(dashboard.control, "stop_submission", stop_submission)
+    monkeypatch.setattr(dashboard.control, "stop", stop)
+    client = TestClient(dashboard.app)
+    draft = "/chat/api/threads/stop"
+    thread = f"/chat/api/threads/{OLD_THREAD}/stop"
+    request_id = "01911111-1234-7123-8123-123456789def"
+    headers = {"Tailscale-User-Login": "owner@example.test", "Origin": "https://laptop.example.test"}
+
+    assert client.post(draft, json={"requestId": request_id}).status_code == 403
+    assert client.post(draft, headers=headers, json={}).status_code == 400
+    assert client.post(draft, headers=headers, json={"requestId": request_id}).json() == {"cancelled": True}
+    assert client.post(thread, headers=headers).json() == {"ok": True}
+    assert calls == [(None, request_id), (OLD_THREAD, None)]
 
 
 def test_chat_draft_model_requires_tailscale_owner(monkeypatch, dashboard):

@@ -89,7 +89,7 @@ def saved_inventory(homes):
                       or role or "Untitled conversation")[:180],
             "preview": snippet(record["preview"]),
             "role": role, "cwd": record["cwd"], "model": record["model"],
-            "updated": record["updated_at"], "archived": bool(record["archived"]), "state": None,
+            "updated": record["updated_at"], "archived": bool(record["archived"]), "can_archive": True, "state": None,
             "profiles": set(), "live_profiles": set(),
         })
         if home != engine.SHARED:
@@ -183,11 +183,12 @@ def runtime_state(thread):
 
 async def overview():
     homes = set(session_homes(engine.SHARED, engine.PROFILES))
-    daemons, rows, terminals = await asyncio.gather(
+    daemons, rows, terminals, archived = await asyncio.gather(
         engine.chat.discover(), asyncio.to_thread(saved_inventory, homes), asyncio.to_thread(terminal_inventory, homes),
+        asyncio.to_thread(engine.archived_chat_ids),
     )
     daemons = [server for server in daemons if server.home in homes]
-    metadata = await asyncio.gather(*(engine.loaded_metadata(server) for server in daemons))
+    metadata = await asyncio.gather(*(engine.loaded_metadata(server, include_agent_errors=True) for server in daemons))
     rank = {None: 0, "open": 1, "error": 2, "running": 3, "waiting": 4}
     for server, details in zip(daemons, metadata):
         for key in server.threads:
@@ -213,16 +214,23 @@ async def overview():
                 if runtime_state(thread) == "error" and not thread.get("name") and not thread.get("preview"):
                     row["empty_failed_chat"] = True
             row["is_agent"] |= is_agent
+            if thread.get("name") and not row["is_agent"]:
+                row["title"] = thread["name"]
             row["preview"] = row["preview"] or snippet(thread.get("preview"))
             row["model"] = thread.get("model") or row["model"]
             row["live_profiles"].add(engine.profile_name(server.home))
             row["state"] = max((row["state"], runtime_state(thread)), key=rank.get)
+            if thread.get("usage_limit_exceeded"):
+                row["usage_limit_exceeded"] = True
+    for key in await asyncio.to_thread(engine.deleted_chat_ids):
+        rows.pop(key, None)
     for terminal in terminals:
         terminal["threads"] = [key for key in terminal["threads"] if key in rows and not rows[key]["archived"]]
         for key in terminal["threads"]:
             rows[key]["live_profiles"].add(terminal["profile"])
             rows[key]["state"] = rows[key]["state"] or "open"
     for row in rows.values():
+        row["archived_in_agenthop"] = row["id"] in archived
         row["profiles"] = sorted(row["profiles"])
         row["live_profiles"] = sorted(row["live_profiles"])
     terminal_counts = Counter(terminal["profile"] for terminal in terminals)
@@ -235,7 +243,8 @@ async def overview():
             rows[key]["preview"] = text
     unlinked = []
     for terminal in terminals:
-        if any(not rows[key]["parent"] and not rows[key]["is_agent"] for key in terminal["threads"]):
+        if terminal["threads"]:
+            # Agent-only matches also belong to existing conversations.
             continue
         requested = terminal.get("last_requested_thread")
         hint = rows.get(requested)

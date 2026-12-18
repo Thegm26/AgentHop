@@ -9,14 +9,21 @@ const labels = {userMessage: 'You', agentMessage: 'Codex', plan: 'Plan', command
 let threads = [];
 let selected = '';
 let revision = 0;
+let archiveVersion = 0;
 let detail;
 let earlier = [];
 let cursor;
 let loading = false;
 let posting = false;
+let stopping = false;
+let startingTurn;
+const refiningLabel = 'Refining prompt…';
 let accessDenied = false;
 let rosterSignature = '';
 let loadingRoster = false;
+let rosterVersion = 0;
+const archiving = new Set();
+const deleting = new Set();
 let messageSignature = '';
 let pendingDraft;
 let resumeFeedback;
@@ -39,25 +46,33 @@ async function request(path = '', data, base = api) {
   return result;
 }
 
+const isArchived = thread => thread?.archived || thread?.archived_in_agenthop;
+
 function renderRoster() {
   const search = $('search').value.trim().toLowerCase();
   const rows = threads.filter(thread => [thread.title, thread.cwd, thread.id, ...(thread.profiles ?? [])]
     .some(value => value?.toLowerCase().includes(search)));
-  $('roster-status').textContent = rows.length ? '' : 'No matching conversations.';
+  const active = rows.filter(thread => !isArchived(thread));
+  const archived = rows.filter(isArchived);
+  $('roster-status').textContent = active.length ? '' :
+    search ? 'No matching active conversations.' : 'No active conversations.';
+  $('archive-empty').hidden = Boolean(archived.length);
+  $('archive-empty').textContent = search ? 'No matching archived conversations.' : 'No archived conversations.';
   const signature = JSON.stringify([selected, rows.map(
-    ({id, title, activity, live, archived, profiles, cwd}) => [id, title, activity, live, archived, profiles, cwd],
+    thread => [thread.id, thread.title, thread.activity, thread.live, isArchived(thread), thread.profiles,
+      thread.cwd, thread.can_archive, accessDenied || archiving.has(thread.id), deleting.has(thread.id)],
   )]);
   if (signature === rosterSignature) return;
   rosterSignature = signature;
-  $('conversations').replaceChildren(...rows.map(thread => {
+  const focusedArchive = document.activeElement?.dataset.archiveId;
+  function conversationLink(thread) {
     const row = document.createElement('li');
     const link = document.createElement('a');
     const title = document.createElement('strong');
     const meta = document.createElement('small');
     title.textContent = thread.title;
     const status = {running: 'Running', waiting: 'Waiting'}[thread.activity] ?? (thread.live ? 'Open' : '');
-    const context = [thread.archived ? 'Archived' : '', ...(thread.profiles ?? []), thread.cwd]
-      .filter(Boolean).join(' · ');
+    const context = [...(thread.profiles ?? []), thread.cwd].filter(Boolean).join(' · ');
     if (status) {
       const label = document.createElement('span');
       label.textContent = status;
@@ -69,20 +84,55 @@ function renderRoster() {
     if (thread.id === selected) link.setAttribute('aria-current', 'page');
     link.append(title, meta);
     row.append(link);
+    const actions = document.createElement('div');
+    actions.className = 'archive-actions';
+    if (thread.can_archive) {
+      const action = isArchived(thread) ? 'Unarchive chat' : 'Archive chat';
+      const archive = document.createElement('button');
+      archive.type = 'button';
+      archive.className = 'archive-row';
+      archive.dataset.archiveId = thread.id;
+      archive.textContent = action;
+      archive.setAttribute('aria-label', action + ': ' + thread.title);
+      archive.disabled = accessDenied || archiving.has(thread.id) || deleting.has(thread.id);
+      archive.addEventListener('click', () => archiveChat(thread.id, true));
+      actions.append(archive);
+    }
+    if (isArchived(thread)) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'archive-row archive-delete';
+      remove.textContent = 'Delete chat';
+      remove.setAttribute('aria-label', 'Delete chat: ' + thread.title);
+      remove.disabled = accessDenied || archiving.has(thread.id) || deleting.has(thread.id) ||
+        ['running', 'waiting'].includes(thread.activity);
+      remove.addEventListener('click', () => deleteArchivedChat(thread));
+      actions.append(remove);
+    }
+    if (actions.childElementCount) row.append(actions);
     return row;
-  }));
+  }
+  $('conversations').replaceChildren(...active.map(conversationLink));
+  $('archived-conversations').replaceChildren(...archived.map(conversationLink));
+  if (focusedArchive) document.querySelector(`[data-archive-id="${focusedArchive}"]`)?.focus({preventScroll: true});
+  if ($('archived-conversations').querySelector('[aria-current]')) $('chat-archive').open = true;
 }
 
 async function refreshRoster() {
   if (accessDenied || loadingRoster) return;
   loadingRoster = true;
+  const current = rosterVersion;
   try {
-    threads = (await request()).threads;
-    renderRoster();
+    const result = await request();
+    if (current === rosterVersion) {
+      threads = result.threads;
+      renderRoster();
+    }
   } catch (error) {
     $('roster-status').textContent = error.message;
   } finally {
     loadingRoster = false;
+    if (current !== rosterVersion) refreshRoster();
   }
 }
 
@@ -103,28 +153,21 @@ async function refreshDraftModel() {
   }
 }
 
+function plainTextArea(text, label) {
+  const field = document.createElement('textarea');
+  field.className = 'message-text';
+  field.setAttribute('aria-label', label);
+  field.readOnly = true;
+  field.rows = 4;
+  field.value = text;
+  return field;
+}
+
 function appendItem(item) {
   const article = document.createElement('article');
   article.className = 'message ' + item.kind;
   const heading = document.createElement('strong');
-  const body = document.createElement('p');
   heading.textContent = labels[item.kind];
-  if (item.kind === 'agentMessage') {
-    const links = /\[([^\]\n]+)\]\(https:\/\/gm26\.tail27b749\.ts\.net\/agenthop\/chat#([0-9a-f-]{36})\)/g;
-    let tail = 0;
-    for (const match of item.text.matchAll(links)) {
-      if (!uuid.test(match[2])) continue;
-      body.append(item.text.slice(tail, match.index));
-      const link = document.createElement('a');
-      link.href = '#' + match[2];
-      link.textContent = match[1];
-      body.append(link);
-      tail = match.index + match[0].length;
-    }
-    body.append(item.text.slice(tail));
-  } else {
-    body.textContent = item.text;
-  }
   if (item.kind === 'commandExecution') {
     const box = document.createElement('details');
     box.dataset.item = item.id;
@@ -139,8 +182,20 @@ function appendItem(item) {
       box.append(output);
     }
     article.append(box);
+  } else if (item.kind === 'agentMessage') {
+    article.append(heading, plainTextArea(item.text, 'Codex reply'));
   } else {
+    const body = document.createElement('p');
+    body.textContent = item.text;
     article.append(heading, body);
+    if (item.refined_prompt !== undefined && item.refined_prompt !== item.text) {
+      const box = document.createElement('details');
+      box.dataset.item = item.id;
+      const summary = document.createElement('summary');
+      summary.textContent = 'Prompt sent to Codex';
+      box.append(summary, plainTextArea(item.refined_prompt, summary.textContent));
+      article.append(box);
+    }
   }
   return article;
 }
@@ -182,23 +237,42 @@ function updateLatest() {
 }
 
 function buttons() {
-  const archived = detail?.archived ?? threads.find(thread => thread.id === selected)?.archived;
+  const row = threads.find(thread => thread.id === selected);
+  const archived = detail?.archived ?? row?.archived;
+  $('archive-chat').hidden = embedded || !detail?.can_archive;
+  $('archive-chat').textContent = archived || (detail?.archived_in_agenthop ?? row?.archived_in_agenthop)
+    ? 'Unarchive chat' : 'Archive chat';
+  $('archive-chat').disabled = accessDenied || Boolean(posting) || archiving.has(selected) || deleting.has(selected);
   const saved = Boolean(detail?.read_only);
   $('prompt').disabled = accessDenied || (Boolean(selected) && !detail) || archived || detail?.managed || detail?.read_only;
   $('prompt').hidden = embedded && saved;
   $('send').hidden = embedded && saved;
   $('resume-chat').hidden = !embedded || !saved || archived || detail?.managed;
   $('resume-chat').disabled = accessDenied || Boolean(resumeFeedback?.busy);
-  $('send').disabled = $('prompt').disabled || posting || !$('prompt').value.trim();
-  $('stop').hidden = detail?.managed || detail?.location !== 'live' || detail?.state !== 'active';
-  $('stop').disabled = accessDenied || posting;
+  $('send').disabled = $('prompt').disabled || posting || stopping || !$('prompt').value.trim();
+  const refining = posting === 'send';
+  $('send').toggleAttribute('data-refining', refining);
+  $('send').querySelector('.send-spinner').hidden = !refining;
+  $('send-label').textContent = refining ? refiningLabel : 'Send';
+  $('stop').hidden = !stopping && !refining && !startingTurn && !detail?.refining &&
+    (detail?.managed || detail?.location !== 'live' || detail?.state !== 'active');
+  $('stop').disabled = accessDenied || stopping || (Boolean(posting) && !refining);
   $('run-queue').hidden = detail?.managed || detail?.location !== 'live' || detail?.state !== 'idle' || !detail?.queue.length;
   $('run-queue').disabled = accessDenied || posting;
+}
+
+function showSendStatus(message = '', {hidden = false, error = false} = {}) {
+  const status = $('send-status');
+  status.classList.toggle('visually-hidden', hidden || !message);
+  status.toggleAttribute('data-error', error);
+  status.textContent = message;
 }
 
 async function refreshChat(older = false) {
   if (!selected || accessDenied || loading || (older && !cursor)) return;
   const current = revision;
+  const currentArchive = archiveVersion;
+  const expectedTurn = startingTurn;
   loading = true;
   try {
     const page = await request('/' + selected + (older ? '?cursor=' + encodeURIComponent(cursor) : ''));
@@ -207,21 +281,28 @@ async function refreshChat(older = false) {
       earlier = [...page.items, ...earlier];
       cursor = page.next;
     } else {
+      if (currentArchive !== archiveVersion && detail) {
+        page.archived = detail.archived;
+        page.archived_in_agenthop = detail.archived_in_agenthop;
+      }
       if (Boolean(detail?.read_only) !== Boolean(page.read_only)) earlier = [];
       if (!detail || !earlier.length) cursor = page.next;
       detail = page;
+      if (expectedTurn && expectedTurn === startingTurn) startingTurn = undefined;
       if (!page.read_only) resumeFeedback = undefined;
       $('title').textContent = page.title;
       showModel(page);
       $('context').textContent = embedded ? (page.profile || '') : [page.cwd, page.profile].filter(Boolean).join(' · ');
-      if (!posting) {
+      if (!posting && !archiving.has(selected)) {
         const archived = page.archived ?? threads.find(thread => thread.id === selected)?.archived;
-        $('chat-status').textContent = page.turn_error || (archived ? 'Archived in Codex.' : page.managed ? 'Managed by Mail Desk.' :
+        const archivedHere = page.archived_in_agenthop ?? threads.some(thread => thread.id === selected && thread.archived_in_agenthop);
+        $('chat-status').textContent = page.turn_error || (archived ? 'Archived in Codex.' : archivedHere ? 'Archived in AgentHop.' : page.managed ? 'Managed by Mail Desk.' :
           page.read_only ? (resumeFeedback?.message || (embedded ? 'This chat is offline. Resume it to reply.' :
             'Viewing saved history. Open this conversation in Codex to continue.')) :
           page.flags.includes('waitingOnApproval') ? 'Waiting for approval in the original Codex client.' :
           page.flags.includes('waitingOnUserInput') ? 'Waiting for input in the original Codex client.' :
-          page.state === 'active' ? 'Codex is working…' : page.state === 'systemError' ? 'Codex reported a session error.' :
+          page.refining ? refiningLabel : page.state === 'active' ? 'Codex is working…' :
+          page.state === 'systemError' ? 'Codex reported a session error.' :
           page.queue.length ? 'Waiting for Codex to pick up the message…' : '');
       }
     }
@@ -258,6 +339,9 @@ function navigate({showDraft = false} = {}) {
   cursor = undefined;
   loading = false;
   posting = false;
+  stopping = false;
+  startingTurn = undefined;
+  showSendStatus();
   const draft = drafts.get(selected);
   pendingDraft = draft?.pendingDraft;
   messageSignature = '';
@@ -286,20 +370,25 @@ function navigate({showDraft = false} = {}) {
 
 async function post(action, body, success) {
   const current = revision;
-  posting = true;
+  posting = action;
   buttons();
   try {
     const result = await request('/' + selected + '/' + action, body);
-    if (current === revision) success(result);
-    await refreshChat();
+    if (current !== revision) return;
+    success(result);
   } catch (error) {
-    if (current === revision) $('chat-status').textContent = error.message;
+    if (current === revision) {
+      if (action === 'send') showSendStatus(error.message, {error: true});
+      else $('chat-status').textContent = error.message;
+    }
+    return;
   } finally {
     if (current === revision) {
       posting = false;
       buttons();
     }
   }
+  refreshChat();
 }
 
 $('composer').addEventListener('submit', async event => {
@@ -307,20 +396,31 @@ $('composer').addEventListener('submit', async event => {
   if ($('send').disabled) return;
   const text = $('prompt').value.trim();
   if (pendingDraft?.text !== text) pendingDraft = {text, requestId: crypto.randomUUID()};
+  showSendStatus(refiningLabel, {hidden: true});
   if (!selected) {
     const current = revision;
-    posting = true;
+    if (embedded) window.frameElement?.dispatchEvent(new Event('agenthop-draft-submitted'));
+    posting = 'send';
     buttons();
     try {
       const thread = await request('', pendingDraft);
       if (current !== revision) return;
+      if (thread.cancelled) {
+        pendingDraft = undefined;
+        showSendStatus('Prompt cancelled.');
+        return;
+      }
       history.replaceState(null, '', '#' + thread.id);
       navigate();
+      startingTurn = thread.turn;
+      buttons();
+      showSendStatus('Message sent.');
       $('chat-status').textContent = 'Codex is working…';
       if (!sessionView) refreshRoster();
     } catch (error) {
+      if (current === revision) showSendStatus(error.message, {error: true});
+    } finally {
       if (current === revision) {
-        $('chat-status').textContent = error.message;
         posting = false;
         buttons();
       }
@@ -328,13 +428,109 @@ $('composer').addEventListener('submit', async event => {
     return;
   }
   post('send', pendingDraft, result => {
-    if ($('prompt').value.trim() === text) $('prompt').value = '';
     pendingDraft = undefined;
-    $('chat-status').textContent = result.turn ? 'Codex is working…' : 'Message queued.';
+    if (result.cancelled) {
+      showSendStatus('Prompt cancelled.');
+      return;
+    }
+    if ($('prompt').value.trim() === text) $('prompt').value = '';
+    startingTurn = result.turn;
+    showSendStatus(result.turn ? 'Message sent.' : 'Message queued.');
   });
 });
-$('stop').addEventListener('click', () => post('stop', {}, () => { $('chat-status').textContent = 'Stop requested.'; }));
+$('stop').addEventListener('click', async () => {
+  const current = revision;
+  const requestId = posting === 'send' ? pendingDraft?.requestId : undefined;
+  stopping = true;
+  buttons();
+  try {
+    const result = await request(selected ? '/' + selected + '/stop' : '/stop', {requestId});
+    if (current !== revision) return;
+    if (result.cancelled) {
+      showSendStatus('Prompt cancelled.');
+    } else {
+      $('chat-status').textContent = result.queued ? 'The message was already queued.' : 'Stop requested.';
+    }
+  } catch (error) {
+    if (current === revision) showSendStatus(error.message, {error: true});
+  } finally {
+    if (current === revision) {
+      stopping = false;
+      buttons();
+      refreshChat();
+    }
+  }
+});
 $('run-queue').addEventListener('click', () => post('run-queue', {}, () => { $('chat-status').textContent = 'Queue restarted.'; }));
+async function archiveChat(id, fromRoster) {
+  if (!id || accessDenied || archiving.has(id) || deleting.has(id)) return;
+  const row = threads.find(thread => thread.id === id);
+  const unarchive = fromRoster ? isArchived(row) : (detail?.archived ?? row?.archived) ||
+    (detail?.archived_in_agenthop ?? row?.archived_in_agenthop);
+  const status = $(fromRoster ? 'roster-archive-status' : 'chat-status');
+  archiving.add(id);
+  status.textContent = unarchive ? 'Unarchiving chat…' : 'Archiving chat…';
+  renderRoster();
+  buttons();
+  try {
+    const state = await request('/' + id + (unarchive ? '/unarchive' : '/archive'), {});
+    ++rosterVersion;
+    const currentRow = threads.find(thread => thread.id === id);
+    if (currentRow) Object.assign(currentRow, state);
+    if (detail && selected === id) {
+      ++archiveVersion;
+      Object.assign(detail, state);
+    }
+    status.textContent = unarchive ? 'Chat unarchived.' : fromRoster ? 'Chat moved to Archived.' : 'Archived in AgentHop.';
+    renderRoster();
+    if (!sessionView) {
+      if (!unarchive) $('chat-archive').open = true;
+      refreshRoster();
+    }
+    if (fromRoster && unarchive) $('conversations').querySelector(`a[href="#${id}"]`)?.focus({preventScroll: true});
+    else if (fromRoster) $('chat-archive').querySelector('summary').focus();
+    else if (selected === id) $('title').focus({preventScroll: true});
+  } catch (error) {
+    status.textContent = error.message;
+    if (fromRoster) status.tabIndex = -1;
+    if (fromRoster) status.focus();
+  } finally {
+    archiving.delete(id);
+    renderRoster();
+    buttons();
+  }
+}
+async function deleteArchivedChat(thread) {
+  const {id, title} = thread;
+  if (accessDenied || deleting.has(id) || archiving.has(id) || ['running', 'waiting'].includes(thread.activity)) return;
+  if (!window.confirm(`Delete “${title}” from AgentHop? Its forks will remain available.\n\nThis cannot be undone.`)) return;
+  const status = $('roster-archive-status');
+  deleting.add(id);
+  status.textContent = 'Deleting chat…';
+  renderRoster();
+  buttons();
+  try {
+    await request('/' + id + '/delete', {confirm: id});
+    ++rosterVersion;
+    threads = threads.filter(row => row.id !== id);
+    if (selected === id) {
+      history.replaceState(null, '', location.pathname + location.search);
+      navigate();
+    }
+    status.textContent = 'Chat deleted.';
+    $('chat-archive').querySelector('summary').focus();
+    refreshRoster();
+  } catch (error) {
+    status.textContent = error.message;
+    status.tabIndex = -1;
+    status.focus();
+  } finally {
+    deleting.delete(id);
+    renderRoster();
+    buttons();
+  }
+}
+$('archive-chat').addEventListener('click', () => archiveChat(selected, false));
 $('older').addEventListener('click', () => refreshChat(true));
 $('resume-chat').addEventListener('click', () => {
   if ($('resume-chat').hidden || $('resume-chat').disabled) return;
@@ -357,7 +553,7 @@ function newChat() {
 }
 $('new-chat').addEventListener('click', newChat);
 $('new-from-list').addEventListener('click', newChat);
-$('conversations').addEventListener('click', event => {
+$('chat-roster').addEventListener('click', event => {
   if (event.target.closest('a')?.hash === location.hash) document.body.removeAttribute('data-show-list');
 });
 $('prompt').addEventListener('input', buttons);

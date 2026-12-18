@@ -37,24 +37,56 @@ summary { cursor: pointer; min-height: 44px; align-content: center; }
 a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offset: .2em; }
 [hidden] { display: none; }
 :focus-visible { outline: 2px solid #a9e3d5; outline-offset: 3px; }
-.agenthop-home { display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); gap: .65rem; max-width: 120rem; height: 100dvh; padding-bottom: 1.2rem; }
-.board-header { position: relative; flex-wrap: wrap; }
-.board-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
-.board-actions .primary { width: auto; }
-#account-menu { margin: 0; }
-#account-menu > summary { padding: .45rem .7rem; border: 1px solid #526970; border-radius: .55rem; background: #202e36; }
-#account-menu > summary:hover, #account-menu[open] > summary { border-color: #a4d5cc; }
-.account-panel { position: absolute; z-index: 1; inset: calc(100% + .4rem) 0 auto auto; width: min(27rem, 100%); max-height: 65dvh; overflow: auto; padding: .75rem; background: #18232b; border: 1px solid #526970; border-radius: .6rem; box-shadow: 0 .65rem 1.5rem #0005; }
+.agenthop-home { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; max-width: 120rem; padding-bottom: 1.2rem; }
+.board-header { flex-wrap: wrap; }
+.board-actions {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: .5rem;
+  align-content: start;
+  padding: .5rem;
+}
+.board-actions > :not(button) { grid-column: 1 / -1; }
+.board-actions > .session-note { margin: 0; overflow-wrap: anywhere; }
+#resume-all { grid-column: 1 / -1; }
+#resume-all-status:empty { display: none; }
+#account-menu, #board-archive { margin: 0; }
+.board-actions > details > summary { padding: .45rem .7rem; border: 1px solid #526970; border-radius: .55rem; background: #202e36; }
+.board-actions > details > summary:hover, .board-actions > details[open] > summary { border-color: #a4d5cc; }
+#board-archived-chats { list-style: none; margin: .25rem 0 0; padding: 0; }
+#board-archived-chats li { display: grid; grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+.archive-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .25rem; }
+.archive-delete { color: #ffc6bc; }
+.archive-delete:hover:enabled { border-color: #ffc6bc; }
+#board-archived-chats a { display: block; min-height: 44px; margin: 0; padding: .5rem; overflow-wrap: anywhere; }
+#board-archive-empty { margin: .45rem .5rem 0; }
+.account-panel { padding: 0 .25rem .25rem; }
 #available-accounts { list-style: none; margin: 0 0 .55rem; padding: 0; }
 #available-accounts li { display: flex; justify-content: space-between; align-items: center; gap: .65rem; padding: .5rem 0; border-bottom: 1px solid #40545c; }
-#available-accounts strong { overflow-wrap: anywhere; }
+#available-accounts li > div { min-width: 0; overflow-wrap: anywhere; }
 #available-accounts small { display: block; color: #b7c9d0; }
 .account-selected { color: #a9e3d5; font-size: .88rem; }
-#account-list { display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; padding: 0; margin: 0; list-style: none; color: #c5d5db; font-size: .85rem; }
-#account-list:empty, #usage-status:empty, #sessions-status:empty { display: none; }
-#session-workspace { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: minmax(26rem, 1fr); gap: .85rem; min-height: 0; overflow-y: auto; }
-@media (min-width: 82rem) {
+#usage-status:empty, #sessions-status:empty { display: none; }
+#session-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: max(28rem, 69dvh); gap: .85rem; min-height: 0; overflow-y: auto; }
+@media (width > 66rem) {
+  .agenthop-home {
+    grid-template: auto auto minmax(0, 1fr) / 14rem minmax(0, 1fr);
+    column-gap: 1.2rem;
+    height: 100dvh;
+  }
+  .board-header { grid-column: 1 / -1; }
+  .board-actions { grid-area: 2 / 1 / 4 / 2; grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .board-summary { grid-area: 2 / 2; }
+  #session-workspace { grid-area: 3 / 2; grid-auto-rows: minmax(26rem, 1fr); }
+  .agenthop-home:has(#sessions-status:empty) #session-workspace { grid-area: 2 / 2 / 4 / 3; }
+}
+@media (min-width: 77rem) {
+  #session-workspace { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 90rem) {
   #session-workspace.four-panes { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .four-panes .pane-controls button { padding-inline: .4rem; }
 }
 .session-pane { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; padding: 0; overflow: hidden; border: 1px solid #40545c; border-radius: .65rem; }
 #session-workspace .terminal-pane { display: block; padding: .8rem; }
@@ -77,12 +109,11 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
 .session-note { color: #b7c9d0; margin: .75rem 0 .45rem; font-size: .875rem; }
 #terminals code { display: block; }
 @media (max-width: 66rem) {
-  .agenthop-home { height: auto; }
-  #session-workspace { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: max(28rem, 69dvh); }
+  .board-actions { max-width: 27rem; padding: 0; }
+  .account-panel { max-height: 40dvh; overflow: auto; }
 }
-@media (max-width: 44rem) {
-  .agenthop-home { display: block; }
-  .board-summary { margin: .75rem 0; }
+@media (max-width: 44rem), (max-width: 66rem) and (max-height: 32rem) and (pointer: coarse) {
+  .agenthop-home { padding-inline: .75rem; }
   #session-workspace { display: none; }
   #mobile-session-list { display: block; margin: 0; padding: 0; list-style: none; }
   #mobile-session-list li { border-top: 1px solid #40545c; }
@@ -96,11 +127,21 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
   .session-waiting { color: #ffe2aa; }
   .session-error { color: #ffc6bc; }
   .agenthop-home[data-mobile-chat] { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); height: 100dvh; padding: .65rem .65rem .5rem; }
-  [data-mobile-chat] .board-summary, [data-mobile-chat] .board-actions,
+  .agenthop-home[data-mobile-chat][data-mobile-actions] { grid-template-rows: auto auto minmax(0, 1fr); }
+  [data-mobile-chat] .board-summary, [data-mobile-chat]:not([data-mobile-actions]) .board-actions,
   [data-mobile-chat] #sessions-heading, [data-mobile-chat] #mobile-session-list { display: none; }
-  [data-mobile-chat] #mobile-session-back, [data-mobile-chat] #mobile-chat-actions:not([hidden]) { display: inline-block; }
+  [data-mobile-chat] .board-actions { max-height: clamp(6.5rem, calc(100dvh - 26rem), 35dvh); overflow: auto; padding: .25rem; }
+  [data-mobile-chat] .account-panel { max-height: none; overflow: visible; }
+  [data-mobile-chat] #mobile-session-back, [data-mobile-chat] #mobile-chat-actions { display: inline-block; }
   [data-mobile-chat] #session-workspace { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); }
   [data-mobile-chat] #session-workspace .session-pane:not(.mobile-selected-pane) { display: none; }
-  [data-mobile-chat]:not([data-mobile-actions]) .pane-controls > :is(.delete-session, .switch-session) { display: none; }
+  [data-mobile-chat]:not([data-mobile-actions]) .pane-controls > :is(.archive-session, .delete-session, .switch-session) { display: none; }
   [data-mobile-chat]:not([data-mobile-actions]) .pane-controls:not(:has(> :is(.pane-state, .pane-subagents, .switch-status):not([hidden]))) { display: none; }
+  @media (orientation: landscape) and (min-width: 32rem) and (max-height: 32rem) {
+    .agenthop-home[data-mobile-chat][data-mobile-actions] {
+      grid-template: auto minmax(0, 1fr) / 14rem minmax(0, 1fr);
+    }
+    [data-mobile-chat][data-mobile-actions] .board-header { grid-column: 1 / -1; }
+    [data-mobile-chat] .board-actions { grid-template-columns: minmax(0, 1fr); max-height: none; }
+  }
 }

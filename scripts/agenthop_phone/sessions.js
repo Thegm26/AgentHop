@@ -2,12 +2,16 @@
   const $ = id => document.getElementById(id);
   const threadId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const statuses = {running: "Running", waiting: "Waiting", open: "Open", error: "Error"};
+  const isArchived = row => row?.archived || row?.archived_in_agenthop;
   const panes = [];
+  let nextDraftKey = 0;
   const board = $("session-workspace").closest("main");
-  const mobile = matchMedia("(max-width: 44rem)");
+  const mobile = matchMedia("(max-width: 44rem), (max-width: 66rem) and (max-height: 32rem) and (pointer: coarse)");
   let mobilePane = null;
   let mobileListSignature = "";
   const deleted = new Set();
+  const unarchiving = new Set();
+  const deleting = new Set();
   const dismissKey = "agenthop.dismissed-unsaved-chats";
   const dismissed = new Set();
   const linkedId = new URLSearchParams(location.search).get("session");
@@ -25,9 +29,12 @@
     const pane = $("session-pane").content.firstElementChild.cloneNode(true);
     pane.setAttribute("aria-label", "Codex session");
     const slot = {id: "", pane, frame: pane.querySelector("iframe"), resume: pane.querySelector(".switch-session"),
-      remove: pane.querySelector(".delete-session"),
+      archive: pane.querySelector(".archive-session"), remove: pane.querySelector(".delete-session"),
+      draftKey: `draft-${++nextDraftKey}`,
       status: pane.querySelector(".switch-status"), busy: false, pending: null};
+    slot.frame.addEventListener("agenthop-draft-submitted", () => { slot.submitted = true; });
     slot.resume.addEventListener("click", () => resume(slot));
+    slot.archive.addEventListener("click", () => archiveChat(slot));
     slot.remove.addEventListener("click", () => deleteChat(slot));
     $("session-workspace").append(pane);
     panes.push(slot);
@@ -43,9 +50,45 @@
   let loading = false;
   let loadingUsage = false;
   let switchingAccount = false;
+  let resumingAll = false;
   let accountRevision = 0;
   let accountListSignature = "";
   let snapshot = "";
+  let overviewVersion = 0;
+  let archiveSignature = "";
+  const desktopButton = $("desktop-controls");
+  let desktopHidden = null;
+  let desktopBusy = false;
+
+  async function updateDesktop(action) {
+    if (desktopBusy) return;
+    desktopBusy = true;
+    desktopButton.disabled = true;
+    const status = $("desktop-status");
+    const previousLabel = desktopButton.textContent;
+    if (action) desktopButton.textContent = action === "hide" ? "Blacking out…" : "Restoring…";
+    let error = "";
+    try {
+      const state = await request("desktop-controls", action ? {action} : undefined);
+      desktopHidden = state.hidden;
+    } catch (failure) {
+      error = failure.message;
+      if (action) {
+        try {
+          desktopHidden = (await request("desktop-controls")).hidden;
+        } catch {
+          // A temporary connection failure should leave the last known action available.
+        }
+      }
+    } finally {
+      desktopButton.textContent = desktopHidden === null ? previousLabel :
+        desktopHidden ? "Restore screen & input" : "Black out & lock input";
+      desktopButton.disabled = desktopHidden === null;
+      status.textContent = error || (desktopHidden ? "Use this button from your phone to restore the laptop." : "");
+      status.hidden = !status.textContent;
+      desktopBusy = false;
+    }
+  }
 
   function element(tag, value, className) {
     const node = document.createElement(tag);
@@ -58,10 +101,6 @@
     if (!account || (account.five_hour_used == null && account.weekly_used == null)) return "Usage unavailable";
     const left = value => value == null ? "—" : `${100 - value}% left`;
     return `5h ${left(account.five_hour_used)} · Week ${left(account.weekly_used)}`;
-  }
-
-  function accountLine(account) {
-    return `${account.id} · ${account.status === "blocked" ? "Limit reached · " : ""}${limits(account)}`;
   }
 
   function sessionLabel(row) {
@@ -77,7 +116,7 @@
   function renderAccounts() {
     const list = $("available-accounts");
     const options = [...accounts.values()];
-    const signature = JSON.stringify([options, switchingAccount]);
+    const signature = JSON.stringify([options, switchingAccount, resumingAll]);
     if (signature === accountListSignature) return;
     accountListSignature = signature;
     const focused = document.activeElement?.dataset.account;
@@ -87,6 +126,7 @@
       const details = [account.duplicate ? "Duplicate account" : !account.authenticated ? "Sign-in required" : limits(account)];
       if (account.recommended) details.push("Suggested profile");
       if (account.status === "blocked") {
+        details.push("Limit reached");
         const reset = account.unblock_at == null ? "Unblock time unavailable" :
           account.unblock_at <= Date.now() ? "Reset due · refresh usage" :
             `Expected unblock ${new Date(account.unblock_at).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"})}`;
@@ -103,7 +143,7 @@
         button.type = "button";
         button.dataset.account = account.id;
         button.setAttribute("aria-label", `Switch to ${account.id}`);
-        button.disabled = switchingAccount;
+        button.disabled = switchingAccount || resumingAll;
         button.addEventListener("click", () => switchAccount(account.id));
         item.append(button);
       }
@@ -152,7 +192,6 @@
     mobilePane = pane;
     pane?.classList.add("mobile-selected-pane");
     board.toggleAttribute("data-mobile-chat", Boolean(pane));
-    $("mobile-chat-actions").hidden = !panes.some(slot => slot.pane === pane && slot.id);
     if (pane && mobile.matches) $("mobile-session-back").focus();
   }
 
@@ -167,7 +206,7 @@
     const entries = panes.map(slot => {
       const row = rows.get(slot.id);
       const terminal = unlinkedTerminals.find(item => item.last_requested_thread === slot.id);
-      return {id: slot.id || "draft", pane: slot.pane, title: row ? sessionLabel(row) : slot.frame.title,
+      return {id: slot.id || slot.draftKey, pane: slot.pane, title: row ? sessionLabel(row) : slot.frame.title,
         state: slot.id ? row?.state || "saved" : "draft",
         account: row?.live_profiles?.join(", ") || terminal?.profile || row?.profiles?.join(", ")};
     });
@@ -197,21 +236,52 @@
     if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.sessionKey === focused)?.focus({preventScroll: true});
   }
 
+  function renderArchive() {
+    const archived = [...rows.values()].filter(row => isArchived(row) && !row.parent && !row.is_agent && !deleted.has(row.id));
+    const signature = JSON.stringify(archived.map(({id, title, can_archive, state}) => [id, title, can_archive, state, unarchiving.has(id), deleting.has(id)]));
+    if (signature === archiveSignature) return;
+    archiveSignature = signature;
+    $("board-archive-empty").hidden = Boolean(archived.length);
+    $("board-archived-chats").replaceChildren(...archived.map(row => {
+      const item = element("li");
+      const link = element("a", row.title);
+      link.href = "/agenthop/chat#" + row.id;
+      item.append(link);
+      const actions = element("div", "", "archive-actions");
+      if (row.can_archive) {
+        const button = element("button", "Unarchive chat");
+        button.type = "button";
+        button.disabled = unarchiving.has(row.id) || deleting.has(row.id);
+        button.setAttribute("aria-label", `Unarchive chat: ${row.title}`);
+        button.addEventListener("click", () => unarchiveChat(row.id));
+        actions.append(button);
+      }
+      const remove = element("button", "Delete chat", "archive-delete");
+      remove.type = "button";
+      remove.disabled = unarchiving.has(row.id) || deleting.has(row.id) || ["running", "waiting"].includes(row.state);
+      remove.setAttribute("aria-label", `Delete chat: ${row.title}`);
+      remove.addEventListener("click", () => deleteSavedChat(row.id, row.title));
+      actions.append(remove);
+      item.append(actions);
+      return item;
+    }));
+  }
+
   function render() {
     renderAccounts();
+    renderArchive();
     for (const slot of [...panes]) {
-      if (rows.get(slot.id)?.empty_failed_chat) removePane(slot);
+      if (rows.get(slot.id)?.empty_failed_chat || (isArchived(rows.get(slot.id)) && !slot.resuming)) removePane(slot);
     }
     const replacements = new Map(activeRows.filter(row => row.forked_from && row.forked_from !== linkedId &&
-      rows.has(row.forked_from) && !rows.get(row.forked_from).state).map(row => [row.forked_from, row]));
+      rows.get(row.forked_from)?.archived_in_agenthop && !rows.get(row.forked_from).state).map(row => [row.forked_from, row]));
     for (const slot of [...panes]) {
       const replacement = replacements.get(slot.id);
       if (!replacement || slot.busy || slot.pending) continue;
       const existing = panes.find(pane => pane.id === replacement.id);
       if (existing) {
         if (mobilePane === slot.pane) showMobilePane(existing.pane);
-        slot.pane.remove();
-        panes.splice(panes.indexOf(slot), 1);
+        removePane(slot);
       } else {
         selectChat(slot, replacement);
       }
@@ -219,7 +289,7 @@
     const used = new Set(panes.map(pane => pane.id));
     const restored = [...new Set([...savedOrder, linkedId, ...unlinkedTerminals.map(item => item.last_requested_thread)])]
       .map(id => replacements.get(id) ?? rows.get(id))
-      .filter(row => row && !row.archived && !row.parent && !row.is_agent && !row.empty_failed_chat && !dismissed.has(row.id));
+      .filter(row => row && !isArchived(row) && !row.parent && !row.is_agent && !row.empty_failed_chat && !dismissed.has(row.id));
     const ordered = [...new Map([...restored, ...activeRows].map(row => [row.id, row])).values()];
     for (const row of ordered) {
       if (!used.has(row.id) && !deleted.has(row.id)) selectChat(addPane(), row);
@@ -249,12 +319,6 @@
       $("session-workspace").append(pane);
     }
     $("session-workspace").classList.toggle("four-panes", panes.length + terminalPanes.size === 4);
-    const relevantAccounts = new Set([selectedAccount?.id, ...activeRows.flatMap(row => row.live_profiles),
-      ...unlinkedTerminals.map(terminal => terminal.profile)]);
-    $("account-list").replaceChildren(...[...relevantAccounts].filter(id => accounts.has(id)).map(id => {
-      const account = accounts.get(id);
-      return element("li", (account.active ? "Selected: " : "") + accountLine(account));
-    }));
     for (const slot of panes) {
       const current = rows.get(slot.id);
       const stateLabel = slot.pane.querySelector(".pane-state");
@@ -264,24 +328,31 @@
       slot.resume.hidden = !slot.id || Boolean(current?.ephemeral);
       slot.resume.textContent = selectedAccount ? `Resume on ${selectedAccount.id}` : "Resume";
       slot.resume.setAttribute("aria-label", `${slot.resume.textContent}: ${current ? sessionLabel(current) : slot.frame.title}`);
-      slot.resume.disabled = slot.busy || switchingAccount || Boolean(slot.pending) || !slot.id;
+      slot.resume.disabled = slot.busy || switchingAccount || resumingAll || Boolean(slot.pending) || !slot.id;
+      slot.archive.hidden = !current?.can_archive || isArchived(current);
+      slot.archive.disabled = slot.busy || resumingAll || Boolean(slot.pending);
       slot.remove.hidden = !slot.id;
       slot.remove.textContent = current?.ephemeral ? "Dismiss" : "Delete chat";
       slot.remove.disabled = slot.resume.disabled || ["running", "waiting"].includes(current?.state);
       slot.remove.title = current?.ephemeral ? "Hide this unsaved chat from the board" :
-        slot.remove.disabled && current?.state ? "Delete is available after the current turn ends" : "Permanently delete this chat";
-      slot.resume.title = "Resume this session with the selected AgentHop account and send continue";
+        slot.remove.disabled && current?.state ? "Delete is available after the current turn ends" : "Delete this chat from AgentHop";
+      slot.resume.title = "Resume this chat on the selected account. If it is open on another account, the resumed copy replaces it here.";
       const agents = [...rows.values()].filter(child => child.parent === slot.id && child.is_agent &&
         ["running", "waiting", "error"].includes(child.state));
       const label = slot.pane.querySelector(".pane-subagents");
       label.hidden = !agents.length;
       label.textContent = `${agents.length === 1 ? "Subagent" : "Subagents"}: ` + agents.map(child => {
-        const details = [child.role, statuses[child.state]].filter(Boolean).join(" · ");
+        const status = child.state === "error" && child.usage_limit_exceeded
+          ? `Usage limit reached${child.live_profiles.length === 1 ? ` on ${child.live_profiles[0]}` : ""}`
+          : statuses[child.state];
+        const details = [child.role, status].filter(Boolean).join(" · ");
         return details ? `${child.title} (${details})` : child.title;
       }).join(", ");
     }
+    const sessions = openSessions();
+    $("resume-all").disabled = switchingAccount || resumingAll || !selectedAccount?.authenticated ||
+      !sessions.length || sessions.some(slot => slot.busy || slot.pending);
     renderMobileList();
-    $("mobile-chat-actions").hidden = !panes.some(slot => slot.pane === mobilePane && slot.id);
   }
 
   async function request(path, body, base = "/agenthop/api/") {
@@ -290,13 +361,16 @@
     const data = await response.json();
     if (!response.ok) {
       const error = new Error(data.detail || "AgentHop is unavailable.");
-      error.deleted = data.deleted;
+      error.canFork = data.canFork === true;
       throw error;
     }
     return data;
   }
 
   function removePane(slot) {
+    const pending = slot.pending;
+    slot.pending = null;
+    pending?.onReconnect?.("unconfirmed");
     slot.pane.remove();
     panes.splice(panes.indexOf(slot), 1);
     if (mobilePane === slot.pane) showMobilePane(null);
@@ -309,6 +383,59 @@
       if (deleted.has(pane.id)) removePane(pane);
     }
     $("sessions-status").textContent = activeRows.length || unlinkedTerminals.length ? "" : "No active sessions";
+  }
+
+  async function archiveChat(slot) {
+    if (slot.archive.hidden || slot.archive.disabled) return;
+    const id = slot.id;
+    slot.busy = true;
+    setStatus(slot, "Archiving chat…");
+    render();
+    try {
+      await request(`${id}/archive`, {}, "/agenthop/chat/api/threads/");
+      ++overviewVersion;
+      const row = rows.get(id);
+      if (row) row.archived_in_agenthop = true;
+      activeRows = activeRows.filter(row => row.id !== id);
+      render();
+      const archive = $("board-archive");
+      archive.open = true;
+      archive.querySelector("summary").focus();
+      refresh();
+    } catch (error) {
+      setStatus(slot, error.message);
+    } finally {
+      slot.busy = false;
+      render();
+    }
+  }
+
+  async function unarchiveChat(id) {
+    if (unarchiving.has(id) || deleting.has(id)) return;
+    const status = $("board-archive-status");
+    unarchiving.add(id);
+    status.textContent = "Unarchiving chat…";
+    renderArchive();
+    try {
+      const state = await request(`${id}/unarchive`, {}, "/agenthop/chat/api/threads/");
+      ++overviewVersion;
+      const row = rows.get(id);
+      if (row) {
+        Object.assign(row, state);
+        const slot = panes.find(pane => pane.id === id) ?? addPane();
+        open(slot, row);
+        showMobilePane(slot.pane);
+        if (!mobile.matches) slot.frame.focus();
+      }
+      status.textContent = "Chat unarchived.";
+      refresh();
+    } catch (error) {
+      status.textContent = error.message;
+      $("board-archive").querySelector("summary").focus();
+    } finally {
+      unarchiving.delete(id);
+      renderArchive();
+    }
   }
 
   async function deleteChat(slot) {
@@ -328,61 +455,136 @@
       render();
       return;
     }
-    slot.busy = true;
-    setStatus(slot, "Checking for forks…");
+    await deleteSavedChat(id, slot.frame.title, slot);
+  }
+
+  async function deleteSavedChat(id, title, slot) {
+    if (deleting.has(id) || unarchiving.has(id) || ["running", "waiting"].includes(rows.get(id)?.state)) return;
+    if (!window.confirm(`Delete “${title}” from AgentHop? Its forks will remain available.\n\nThis cannot be undone.`)) return;
+    const status = text => slot ? setStatus(slot, text) : $("board-archive-status").textContent = text;
+    deleting.add(id);
+    if (slot) slot.busy = true;
+    status("Deleting chat…");
     render();
     try {
-      const base = "/agenthop/chat/api/threads/";
-      const path = `${id}/delete`;
-      const {forks} = await request(path, undefined, base);
-      const related = forks.length ? "\n\nAlso delete these forks:\n" +
-        forks.map(fork => `• ${fork.title} (${fork.id.slice(-8)})`).join("\n") : "";
-      if (!window.confirm(`Permanently delete “${slot.frame.title}” and its spawned sessions?${related}\n\nThis cannot be undone.`)) {
-        setStatus(slot, "");
-        return;
-      }
-      setStatus(slot, "Deleting chat…");
-      const result = await request(path, {confirm: id, forks: forks.map(fork => fork.id)}, base);
-      removeDeletedChats(result.deleted);
-      $("new-session").focus();
+      await request(`${id}/delete`, {confirm: id}, "/agenthop/chat/api/threads/");
+      ++overviewVersion;
+      removeDeletedChats([id]);
+      if (!slot) status("Chat deleted.");
+      (slot ? $("new-session") : $("board-archive").querySelector("summary")).focus();
       refresh();
     } catch (error) {
-      if (error.deleted?.length) removeDeletedChats(error.deleted);
-      setStatus(slot, error.message);
+      status(error.message);
       refresh();
     } finally {
-      slot.busy = false;
+      deleting.delete(id);
+      if (slot) slot.busy = false;
       render();
     }
   }
 
-  async function resume(slot, inline = false) {
-    if (slot.busy || switchingAccount || slot.pending || !slot.id) {
+  function openSessions() {
+    return panes.filter(slot => slot.id && !slot.resume.hidden && !isArchived(rows.get(slot.id)));
+  }
+
+  async function resumeAll() {
+    if ($("resume-all").disabled) return;
+    const account = selectedAccount.id;
+    const revision = accountRevision;
+    const sessions = openSessions().map(slot => ({slot, id: slot.id}));
+    const status = $("resume-all-status");
+    const counts = {connected: 0, pending: 0, unconfirmed: 0, failed: 0};
+    function showResults() {
+      if (resumingAll || revision !== accountRevision) return;
+      const summary = [`${counts.connected} open on ${account}`];
+      if (counts.pending) summary.push(`${counts.pending} reconnecting`);
+      if (counts.unconfirmed) summary.push(`${counts.unconfirmed} unconfirmed. See session details`);
+      if (counts.failed) summary.push(`${counts.failed} failed. See session details`);
+      status.textContent = summary.join(" · ") + ".";
+    }
+    resumingAll = true;
+    render();
+    try {
+      for (const [index, {slot, id}] of sessions.entries()) {
+        status.textContent = `Resuming ${index + 1} of ${sessions.length} on ${account}…`;
+        if (slot.id !== id || !slot.pane.isConnected || isArchived(rows.get(id))) {
+          counts.unconfirmed++;
+          continue;
+        }
+        const result = await resume(slot, false, account, outcome => {
+          counts.pending--;
+          counts[outcome]++;
+          showResults();
+        });
+        counts[result ?? "failed"]++;
+      }
+    } finally {
+      resumingAll = false;
+      showResults();
+      render();
+    }
+  }
+
+  async function resume(slot, inline = false, batchAccount, onReconnect) {
+    if (slot.busy || switchingAccount || (resumingAll && !batchAccount) || slot.pending ||
+        !slot.id || !slot.pane.isConnected) {
       if (inline) slot.frame.contentWindow?.postMessage({type: "agenthop-resume-status", id: slot.id, busy: false,
         message: slot.status.textContent || "Wait for the account change to finish, then try again."}, location.origin);
       return;
     }
     slot.inlineResume = inline;
+    slot.resuming = true;
     slot.busy = true;
     setStatus(slot, "Checking the selected AgentHop account…");
     render();
     try {
-      const data = await request("session-accounts");
-      displayAccounts(data);
-      const account = data.accounts.find(item => item.active && item.authenticated);
-      if (!account) throw new Error("Select a signed-in Codex account in AgentHop first.");
-      setStatus(slot, `Resuming with ${account.id}…`);
-      const result = await request("session-resume", {session: slot.id, account: account.id});
+      let account = batchAccount;
+      if (!account) {
+        const data = await request("session-accounts");
+        displayAccounts(data);
+        account = data.accounts.find(item => item.active && item.authenticated)?.id;
+        if (!account) throw new Error("Select a signed-in Codex account in AgentHop first.");
+      }
+      setStatus(slot, `Resuming with ${account}…`);
+      const session = slot.id;
+      const payload = {session, account};
+      let result;
+      try {
+        result = await request("session-resume", payload);
+      } catch (error) {
+        if (!error.canFork) throw error;
+        if (slot.forkRequest?.account !== account || slot.forkRequest?.session !== session) {
+          slot.forkRequest = {account, session, id: crypto.randomUUID()};
+        }
+        result = await request("session-resume", {...payload, forkRequest: slot.forkRequest.id});
+      }
       if (result.status === "connected") {
         setStatus(slot, `Already open on ${result.account}.`);
+      } else if (result.status === "forked" || result.status === "forked_started") {
+        ++overviewVersion;
+        const original = rows.get(session);
+        const copy = rows.get(result.session) ?? {...original, id: result.session, title: original?.title ?? slot.frame.title};
+        if (original) original.archived_in_agenthop = true;
+        activeRows = activeRows.filter(row => row.id !== session);
+        const existing = panes.find(pane => pane.id === result.session);
+        const wasSelected = existing && mobilePane === existing.pane;
+        if (existing) removePane(existing);
+        selectChat(slot, copy);
+        if (wasSelected) showMobilePane(slot.pane);
+        setStatus(slot, result.status === "forked_started" ? `Resumed on ${result.account}.`
+          : `Opened on ${result.account}. Check whether Continue reached Codex.`);
       } else {
-        slot.pending = {account: result.account, deadline: Date.now() + 30000};
+        slot.pending = {account: result.account, deadline: Date.now() + 30000, onReconnect};
         setStatus(slot, `Resume launched with ${result.account}. Waiting for Codex to reconnect.`);
       }
+      delete slot.forkRequest;
       refresh();
+      if (result.status === "connected" || result.status === "forked_started") return "connected";
+      return result.status === "forked" ? "unconfirmed" : "pending";
     } catch (error) {
       setStatus(slot, error.message);
     } finally {
+      slot.resuming = false;
       slot.busy = false;
       if (slot.inlineResume) sendResumeStatus(slot);
       render();
@@ -408,13 +610,14 @@
   }
 
   async function switchAccount(id) {
-    if (switchingAccount) return;
+    if (switchingAccount || resumingAll) return;
     switchingAccount = true;
     ++accountRevision;
     $("usage-status").textContent = `Selecting ${id}…`;
     render();
     try {
       const result = await request("session-accounts/select", {account: id});
+      $("resume-all-status").textContent = "";
       displayAccounts({accounts: [...accounts.values()].map(account => ({...account, active: account.id === result.account}))});
       $("usage-status").textContent = `Selected ${result.account}.`;
       const draft = panes.find(slot => !slot.id);
@@ -431,13 +634,15 @@
   async function refresh() {
     if (loading) return;
     loading = true;
+    const current = overviewVersion;
     try {
       const data = await request("session-overview");
+      if (current !== overviewVersion) return;
       const next = JSON.stringify([data.threads, data.unlinked_terminals]);
       if (next === snapshot && !panes.some(pane => pane.pending)) return;
       snapshot = next;
       rows = new Map(data.threads.map(row => [row.id, row]));
-      activeRows = data.threads.filter(row => row.state && !row.parent && !row.is_agent &&
+      activeRows = data.threads.filter(row => row.state && !isArchived(row) && !row.parent && !row.is_agent &&
         !deleted.has(row.id) && !row.empty_failed_chat && !dismissed.has(row.id));
       unlinkedTerminals = data.unlinked_terminals ?? [];
       titleCounts = new Map();
@@ -445,13 +650,15 @@
       $("sessions-status").textContent = activeRows.length || unlinkedTerminals.length ? "" : "No active sessions";
       for (const slot of panes) {
         if (!slot.pending) continue;
-        const {account, deadline} = slot.pending;
+        const {account, deadline, onReconnect} = slot.pending;
         if (rows.get(slot.id)?.live_profiles.includes(account)) {
           slot.pending = null;
           setStatus(slot, `Codex reconnected with ${account}.`);
+          onReconnect?.("connected");
         } else if (Date.now() >= deadline) {
           slot.pending = null;
           setStatus(slot, `Resume terminal launched with ${account}. Codex has not reconnected yet.`);
+          onReconnect?.("unconfirmed");
         }
       }
       render();
@@ -460,6 +667,7 @@
       $("sessions-status").textContent = error.message;
     } finally {
       loading = false;
+      if (current !== overviewVersion) refresh();
     }
   }
 
@@ -476,21 +684,21 @@
     if (!slot.id && threadId.test(event.data.id)) {
       const duplicate = panes.find(pane => pane.id === event.data.id);
       if (duplicate) {
-        duplicate.pane.remove();
-        panes.splice(panes.indexOf(duplicate), 1);
+        removePane(duplicate);
       }
       open(slot, row ?? {id: event.data.id, title: "New Codex chat"}, {fromFrame: true});
       refresh();
       return;
     }
-    if (slot.busy || slot.pending || panes.some(pane => pane.id === event.data.id) || !row || row.parent || row.is_agent) {
+    if (slot.busy || slot.pending || panes.some(pane => pane.id === event.data.id) || !row ||
+        isArchived(row) || row.parent || row.is_agent) {
       slot.frame.contentWindow.location.replace("/agenthop/chat?view=embedded#" + slot.id);
       return;
     }
     open(slot, row, {fromFrame: true});
   });
   $("new-session").addEventListener("click", () => {
-    let slot = panes.find(pane => !pane.id);
+    let slot = panes.find(pane => !pane.id && !pane.submitted);
     if (!slot) {
       slot = addPane();
       slot.pane.setAttribute("aria-label", "New Codex chat");
@@ -506,20 +714,24 @@
   $("mobile-session-back").addEventListener("click", () => {
     const selected = panes.find(slot => slot.pane === mobilePane);
     const terminal = [...terminalPanes].find(([, pane]) => pane === mobilePane);
-    const key = selected ? selected.id || "draft" : terminal && `terminal-${terminal[0]}`;
+    const key = selected ? selected.id || selected.draftKey : terminal && `terminal-${terminal[0]}`;
     showMobilePane(null);
     [...$("mobile-session-list").querySelectorAll("button")].find(button => button.dataset.sessionKey === key)?.focus();
   });
   $("mobile-chat-actions").addEventListener("click", () => setMobileActions(!board.hasAttribute("data-mobile-actions")));
-  board.addEventListener("keydown", event => {
+  document.addEventListener("keydown", event => {
     if (event.key !== "Escape" || !mobile.matches || !board.hasAttribute("data-mobile-actions")) return;
     setMobileActions(false);
     $("mobile-chat-actions").focus();
   });
   $("refresh-usage").addEventListener("click", () => refreshUsage(true));
+  $("resume-all").addEventListener("click", resumeAll);
+  desktopButton.addEventListener("click", () => updateDesktop(desktopHidden ? "restore" : "hide"));
   if (/^#sessions?=/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
   refresh();
   refreshUsage();
+  updateDesktop();
   setInterval(() => { if (!document.hidden) refresh(); }, 10000);
   setInterval(() => { if (!document.hidden) refreshUsage(); }, 30000);
+  setInterval(() => { if (!document.hidden) updateDesktop(); }, 10000);
 })();

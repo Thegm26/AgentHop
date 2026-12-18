@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -17,6 +18,10 @@ from websockets.exceptions import WebSocketException
 
 from agenthop.session_index import indexed_threads, session_homes
 from live_terminals import live_terminals
+from prompt_refinement import SENSITIVE, generate_title, refinement
+
+MASTERVIEW_MODEL = "gpt-6.2-sol"
+MASTERVIEW_EFFORT = "medium"
 
 
 HOME = Path.home()
@@ -24,9 +29,12 @@ SHARED = HOME / ".codex"
 PROFILES = HOME / ".codex-profiles"
 DAEMONS = Path(f"/tmp/codex-daemon-{os.getuid()}")
 RUNTIME = Path(f"/run/user/{os.getuid()}")
+CHAT_ARCHIVE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agenthop/chat-archive"
+CHAT_DELETED = CHAT_ARCHIVE.with_name("chat-deleted")
 THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 IO_ERRORS = (OSError, EOFError, TimeoutError, WebSocketException, ValueError, KeyError)
+LOGGER = logging.getLogger(__name__)
 
 
 class ChatError(Exception):
@@ -35,10 +43,45 @@ class ChatError(Exception):
         self.status = status
 
 
-class PartialDeletion(ChatError):
-    def __init__(self, deleted, error):
-        super().__init__(f"Deleted {len(deleted)} related chats before deletion stopped. {str(error)[:350]}")
-        self.deleted = deleted
+class PromptCancelled(ChatError):
+    def __init__(self):
+        super().__init__("Prompt cancelled.")
+
+
+class PromptSubmission:
+    def __init__(self):
+        self.result = None
+        self.preparation = None
+        self.cancelled = False
+        self.dispatched = False
+
+    def check(self):
+        if self.cancelled:
+            raise PromptCancelled()
+
+    async def prepare(self, refine, *args):
+        self.check()
+        self.preparation = asyncio.create_task(refine(*args))
+        try:
+            return await self.preparation
+        except asyncio.CancelledError:
+            self.check()
+            raise
+        finally:
+            self.preparation = None
+
+    def dispatch(self):
+        self.check()
+        self.dispatched = True
+
+    def cancel(self):
+        if self.dispatched:
+            return False
+        if not self.cancelled:
+            self.cancelled = True
+            if self.preparation is not None:
+                self.preparation.cancel()
+        return True
 
 
 class RpcError(Exception):
@@ -101,7 +144,7 @@ async def probe(path):
         return None
 
 
-async def loaded_metadata(server):
+async def loaded_metadata(server, *, include_agent_errors=False):
     rows = {}
     if not server.threads:
         return rows
@@ -114,6 +157,21 @@ async def loaded_metadata(server):
                     rows[thread_id] = (await client.request("thread/read", threadId=thread_id))["thread"]
                 except RpcError:
                     continue
+            if include_agent_errors:
+                for thread_id, thread in rows.items():
+                    source = thread.get("source")
+                    if not isinstance(source, dict) or "subAgent" not in source:
+                        continue
+                    if thread.get("status", {}).get("type") != "systemError":
+                        continue
+                    try:
+                        page = await client.request("thread/turns/list", threadId=thread_id, limit=1,
+                                                    sortDirection="desc", itemsView="notLoaded")
+                    except RpcError:
+                        continue
+                    latest = next(iter(page["data"]), {})
+                    if (latest.get("error") or {}).get("codexErrorInfo") == "usageLimitExceeded":
+                        thread["usage_limit_exceeded"] = True
     except (*IO_ERRORS, RpcError):
         pass
     return rows
@@ -167,9 +225,10 @@ def embedded_profiles():
 
 def saved_threads(thread_id=None):
     rows = {}
+    deleted = deleted_chat_ids()
     for home, record in indexed_threads(SHARED, PROFILES, thread_id=thread_id, top_level=True):
         key = record["id"]
-        if not isinstance(key, str) or not THREAD_ID.fullmatch(key):
+        if not isinstance(key, str) or not THREAD_ID.fullmatch(key) or key in deleted:
             continue
         if key not in rows:
             rows[key] = {"id": key, "title": (record["name"] or record["title"] or record["preview"]
@@ -186,6 +245,42 @@ def saved_threads(thread_id=None):
         if isinstance(record["rollout_path"], str) and record["rollout_path"]:
             row["rollouts"].append(Path(record["rollout_path"]))
     return rows
+
+
+def archived_chat_ids():
+    return chat_marker_ids(CHAT_ARCHIVE)
+
+
+def deleted_chat_ids():
+    return chat_marker_ids(CHAT_DELETED)
+
+
+def chat_marker_ids(directory):
+    try:
+        return {entry.name for entry in directory.iterdir() if THREAD_ID.fullmatch(entry.name)}
+    except FileNotFoundError:
+        return set()
+
+
+def is_chat_archived(thread_id):
+    return (CHAT_ARCHIVE / thread_id).is_file()
+
+
+def is_chat_deleted(thread_id):
+    return (CHAT_DELETED / thread_id).is_file()
+
+
+def retain_deleted_chat(thread_id):
+    CHAT_DELETED.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (CHAT_DELETED / thread_id).touch(mode=0o600, exist_ok=True)
+
+
+def archive_chat(thread_id):
+    if not THREAD_ID.fullmatch(thread_id) or thread_id not in saved_threads(thread_id):
+        raise ChatError("No saved conversation found to archive.", 404)
+    CHAT_ARCHIVE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep visibility separate from Codex's history, index, and running sessions.
+    (CHAT_ARCHIVE / thread_id).touch(mode=0o600, exist_ok=True)
 
 
 def creation_order(row):
@@ -218,6 +313,22 @@ def saved_rollout(row):
     return None
 
 
+def rollout_message(line):
+    try:
+        entry = json.loads(line)
+        payload = entry["payload"]
+        if entry["type"] != "response_item" or payload["type"] != "message":
+            return None
+        role = payload.get("role")
+        if role not in {"user", "assistant"}:
+            return None
+        message = "\n".join(part["text"] for part in payload["content"]
+                            if part.get("type") in {"input_text", "output_text"} and part.get("text"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return {"kind": "userMessage" if role == "user" else "agentMessage", "text": message}
+
+
 def read_rollout(path, cursor):
     """Return one bounded page of persisted user and assistant messages."""
     page_bytes = 4 * 1024 * 1024
@@ -237,20 +348,11 @@ def read_rollout(path, cursor):
         offset = end
         for line in reversed(lines):
             offset -= len(line)
-            try:
-                entry = json.loads(line)
-                payload = entry["payload"]
-                if entry["type"] != "response_item" or payload["type"] != "message":
-                    continue
-                role = payload.get("role")
-                if role not in {"user", "assistant"}:
-                    continue
-                message = "\n".join(part["text"] for part in payload["content"]
-                                    if part.get("type") in {"input_text", "output_text"} and part.get("text"))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            item = rollout_message(line)
+            if item is None:
                 continue
-            items.append({"id": f"rollout:{offset}", "kind": "userMessage" if role == "user" else "agentMessage",
-                          "text": message[:64000] or "[Attachment]"})
+            item.update(id=f"rollout:{offset}", text=item["text"][:64000] or "[Attachment]")
+            items.append(item)
             if len(items) == 60:
                 return list(reversed(items)), f"rollout:{offset}" if offset else None
         next_offset = start if start < end else max(0, end - page_bytes)
@@ -292,8 +394,50 @@ def submission_receipt(thread_id, request_id, *, action, receipt=None):
             conn.execute("DELETE FROM submission WHERE thread=? AND request=?", key)
 
 
+def automatic_title_claim(thread_id, *, claim=False):
+    state = CHAT_ARCHIVE.parent
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    database = state / "automatic-titles.sqlite"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS title_claim (thread TEXT PRIMARY KEY)")
+        if claim:
+            return conn.execute("INSERT OR IGNORE INTO title_claim VALUES (?)", (thread_id,)).rowcount == 1
+        return conn.execute("SELECT 1 FROM title_claim WHERE thread=?", (thread_id,)).fetchone() is not None
+
+
 def text_input(content):
     return "\n".join(item["text"] for item in content if item.get("type") == "text" and item.get("text"))
+
+
+def refinement_context(thread_id):
+    row = saved_threads(thread_id).get(thread_id)
+    if not row:
+        return []
+    path = saved_rollout(row)
+    if not path:
+        return []
+    # Read the saved conversation in chronological order independently of UI pagination.
+    with path.open("rb") as file:
+        items = [item for line in file if (item := rollout_message(line)) and item["text"]]
+    items = decorate_history(thread_id, items)
+    return [{"role": item["kind"], "text": item["text"]} for item in items
+            if not item["text"].lstrip().startswith(("<environment_context>", "<turn_aborted>"))
+            and not SENSITIVE.search(item["text"])]
+
+
+async def prepare_message(thread_id, request_id, message, profile):
+    try:
+        return await refinement.prepare(RUNTIME, thread_id, request_id, message,
+                                        lambda: refinement_context(thread_id), profile)
+    except (OSError, sqlite3.Error):
+        return message
+
+
+def decorate_history(thread_id, items):
+    try:
+        return refinement.decorate(RUNTIME, thread_id, items)
+    except (OSError, sqlite3.Error):
+        return items
 
 
 def display_item(entry):
@@ -322,7 +466,11 @@ class Chat:
         self.refreshed = -60
         self.discovery = asyncio.Lock()
         self.submission = asyncio.Lock()
+        self.message_locks = {}
         self.started = {}
+        self.title_jobs = {}
+        self.title_retry_at = {}
+        self.titled = set()
 
     async def discover(self, force=False):
         async with self.discovery:
@@ -335,8 +483,10 @@ class Chat:
             return self.daemons
 
     async def roster(self):
-        daemons, rows, embedded = await asyncio.gather(self.discover(), asyncio.to_thread(saved_threads),
-                                                        asyncio.to_thread(embedded_profiles))
+        daemons, rows, embedded, archived = await asyncio.gather(
+            self.discover(), asyncio.to_thread(saved_threads), asyncio.to_thread(embedded_profiles),
+            asyncio.to_thread(archived_chat_ids),
+        )
         live_profiles = {}
         for server in daemons:
             for thread_id in server.threads:
@@ -355,24 +505,30 @@ class Chat:
                                        or "Untitled conversation", "cwd": thread.get("cwd"),
                                        "updated": thread.get("updatedAt", 0), "archived": False, "profiles": [],
                                        "created_at_ms": (thread.get("createdAt") or 0) * 1000}
+                elif thread.get("name"):
+                    rows[thread_id]["title"] = thread["name"]
                 status = thread.get("status", {})
                 if status.get("type") == "active":
                     if set(status.get("activeFlags") or ()) & {"waitingOnApproval", "waitingOnUserInput"}:
                         waiting.add(thread_id)
                     else:
                         running.add(thread_id)
+        deleted = await asyncio.to_thread(deleted_chat_ids)
         roster = []
         for row in rows.values():
+            if row["id"] in deleted:
+                continue
             homes = live_profiles.get(row["id"], set())
             profiles = sorted(set(row["profiles"]) | {profile_name(home) for home in homes})
             roster.append({key: value for key, value in row.items() if key not in {"shared", "rollouts", "profiles"}}
-                          | {"live": bool(homes), "profiles": profiles,
+                          | {"live": bool(homes), "profiles": profiles, "can_archive": bool(row.get("rollouts")),
+                             "archived_in_agenthop": row["id"] in archived,
                              "activity": "running" if row["id"] in running else
                                          "waiting" if row["id"] in waiting else None})
         return sorted(roster, key=creation_order, reverse=True)
 
     async def route(self, thread_id, writing=False):
-        if not THREAD_ID.fullmatch(thread_id):
+        if not THREAD_ID.fullmatch(thread_id) or await asyncio.to_thread(is_chat_deleted, thread_id):
             raise ChatError("Conversation not found.", 404)
         daemons, saved = await asyncio.gather(self.discover(force=writing), asyncio.to_thread(saved_threads, thread_id))
         loaded = [server for server in daemons if thread_id in server.threads]
@@ -451,8 +607,51 @@ class Chat:
         return {"id": thread_id, "title": row["title"], "cwd": row["cwd"],
                 "profile": ", ".join(row["profiles"]), "model": row["model"],
                 "reasoning_effort": row["reasoning_effort"], "location": "saved", "managed": False,
-                "read_only": True, "archived": row["archived"], "state": "unknown", "flags": [], "queue": [],
-                "next": following, "items": items}
+                "read_only": True, "archived": row["archived"], "can_archive": True,
+                "state": "unknown", "flags": [], "queue": [],
+                "next": following, "items": decorate_history(thread_id, items)}
+
+    def schedule_title(self, server, thread_id, entries):
+        if (thread_id in self.titled or thread_id in self.title_jobs
+                or time.monotonic() < self.title_retry_at.get(thread_id, 0)):
+            return
+        messages = []
+        for entry in reversed(entries):
+            item = entry["item"]
+            if item.get("type") == "userMessage":
+                messages.append({"role": "user", "text": text_input(item["content"])})
+            elif item.get("type") == "agentMessage" and item.get("phase") in {None, "final_answer"}:
+                messages.append({"role": "assistant", "text": item.get("text") or ""})
+        messages = [message for message in messages if message["text"].strip()]
+        if len(messages) >= 4 and any(message["role"] == "user" for message in messages):
+            context = [{**message, "text": message["text"][:1000]} for message in messages[:5]
+                       if not SENSITIVE.search(message["text"])]
+            if context:
+                self.title_jobs[thread_id] = asyncio.create_task(self.set_automatic_title(server, thread_id, context))
+
+    async def set_automatic_title(self, server, thread_id, messages):
+        try:
+            if await asyncio.to_thread(automatic_title_claim, thread_id):
+                self.titled.add(thread_id)
+                return
+            title = await generate_title(messages, server.home)
+            if not title:
+                self.title_retry_at[thread_id] = time.monotonic() + 60
+                return
+            async with connect(server.path) as (client, _):
+                thread = (await client.request("thread/read", threadId=thread_id))["thread"]
+                if not thread.get("name"):
+                    # Record the attempt before sending so a lost response cannot cause a second rename.
+                    claimed = await asyncio.to_thread(automatic_title_claim, thread_id, claim=True)
+                    self.titled.add(thread_id)
+                    if claimed:
+                        await client.request("thread/name/set", threadId=thread_id, name=title)
+            self.title_retry_at.pop(thread_id, None)
+        except (ChatError, RpcError, *IO_ERRORS, TypeError, AttributeError, sqlite3.Error) as error:
+            LOGGER.warning("Automatic title failed for %s (%s)", thread_id, type(error).__name__)
+            self.title_retry_at[thread_id] = time.monotonic() + 60
+        finally:
+            self.title_jobs.pop(thread_id, None)
 
     async def read_rpc(self, thread_id, cursor):
         server, saved, location = await self.route(thread_id)
@@ -477,28 +676,25 @@ class Chat:
             except RpcError:
                 queue = {"data": []}
             managed = server.path == (RUNTIME / "mail-desk-codex/control.sock").resolve()
+            if (not cursor and location == "live" and not managed and not (saved or {}).get("archived")
+                    and not thread.get("name") and state["type"] == "idle"):
+                self.schedule_title(server, thread_id, page["data"])
             return {"id": thread_id, "title": thread.get("name") or thread.get("preview") or "Untitled conversation",
                     "cwd": thread.get("cwd"), "profile": profile_name(server.home) if location != "saved" else "",
                     "model": thread.get("model") or (saved or {}).get("model"),
                     "reasoning_effort": (thread.get("reasoningEffort") if thread.get("model")
                                          else (saved or {}).get("reasoning_effort")),
                     "location": location, "managed": managed, "archived": (saved or {}).get("archived"),
+                    "can_archive": bool(saved),
                     "state": state["type"], "flags": state.get("activeFlags", []),
                     "next": page.get("nextCursor"),
-                    "items": [item for entry in reversed(page["data"]) if (item := display_item(entry))],
-                    "queue": [{"id": item["id"], "text": text_input(item["input"])} for item in queue["data"]]}
+                    "items": decorate_history(thread_id,
+                                [item for entry in reversed(page["data"]) if (item := display_item(entry))]),
+                    "queue": decorate_history(thread_id, [{"id": item["id"], "kind": "queued",
+                                "text": text_input(item["input"])} for item in queue["data"]])}
 
     async def draft_model(self):
-        server = await self.profile_daemon(active_home())
-        async with connect(server.path) as (client, _):
-            config = (await client.request("config/read", cwd=str(HOME)))["config"]
-            model, effort = config.get("model"), config.get("model_reasoning_effort")
-            if not model:
-                result = await client.request("model/list", modelProvider=config.get("model_provider"))
-                default = next((entry for entry in result["data"] if entry.get("isDefault")), {})
-                model = default.get("model")
-                effort = effort or default.get("defaultReasoningEffort")
-            return {"model": model, "reasoning_effort": effort}
+        return {"model": MASTERVIEW_MODEL, "reasoning_effort": MASTERVIEW_EFFORT}
 
     @staticmethod
     async def turn_page(client, thread_id, cursor):
@@ -513,7 +709,20 @@ class Chat:
         return {"data": [{"item": item} for turn in page["data"] for item in reversed(turn["items"])],
                 "nextCursor": "turns:" + page["nextCursor"] if page.get("nextCursor") else None}
 
-    async def send(self, thread_id, message, request_id):
+    async def send(self, thread_id, message, request_id, submission=None):
+        # Preserve per-thread order while other conversations refine independently.
+        lock = self.message_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            server, row, location = await self.route(thread_id, writing=True)
+            if row and row["archived"]:
+                raise ChatError("Unarchive this conversation in Codex before sending a message.")
+            if location == "saved" and row and str(row["cwd"]).startswith(str(RUNTIME / "mail-desk-codex") + "/"):
+                raise ChatError("This conversation must be resumed by its Mail Desk worker.")
+            args = (thread_id, request_id, message, server.home)
+            prepared = await (submission.prepare(prepare_message, *args) if submission else prepare_message(*args))
+            return await self.send_prepared(thread_id, prepared, request_id, submission)
+
+    async def send_prepared(self, thread_id, prepared, request_id, submission=None):
         async with self.submission:
             server, row, location = await self.route(thread_id, writing=True)
             if row and row["archived"]:
@@ -525,12 +734,16 @@ class Chat:
                     await client.request("thread/resume", threadId=thread_id, excludeTurns=True)
                 existing = await asyncio.to_thread(submission_receipt, thread_id, request_id, action="begin")
                 if existing:
+                    if submission:
+                        submission.dispatched = True
                     return existing
                 try:
+                    if submission:
+                        submission.dispatch()
                     result = await client.request("thread/queue/add", threadId=thread_id, clientUserMessageId=request_id,
-                                                  input=[{"type": "text", "text": message, "text_elements": []}])
+                                                  input=[{"type": "text", "text": prepared, "text_elements": []}])
                     receipt = {"queued": result["queuedSubmission"]["id"], "embedded": location == "embedded"}
-                except RpcError:
+                except (PromptCancelled, RpcError):
                     await asyncio.to_thread(submission_receipt, thread_id, request_id, action="rejected")
                     raise
                 except IO_ERRORS as error:
@@ -539,25 +752,25 @@ class Chat:
             self.refreshed = -60
             return receipt
 
-    async def stop(self, thread_id):
+    async def stop(self, thread_id, turn_id=None):
         server, _, location = await self.route(thread_id, writing=True)
         if location != "live":
             raise ChatError("Stop is available while the owning Codex server is reachable.")
         async with connect(server.path) as (client, _):
-            page = await client.request("thread/turns/list", threadId=thread_id, limit=1, itemsView="notLoaded")
-            turn = next((turn for turn in page["data"] if turn["status"] == "inProgress"), None)
-            if not turn:
-                raise ChatError("There is no active turn to stop.")
-            await client.request("turn/interrupt", threadId=thread_id, turnId=turn["id"])
+            if turn_id is None:
+                page = await client.request("thread/turns/list", threadId=thread_id, limit=1, itemsView="notLoaded")
+                turn = next((turn for turn in page["data"] if turn["status"] == "inProgress"), None)
+                if not turn:
+                    raise ChatError("There is no active turn to stop.")
+                turn_id = turn["id"]
+            await client.request("turn/interrupt", threadId=thread_id, turnId=turn_id)
 
     async def delete(self, thread_id):
+        if not THREAD_ID.fullmatch(thread_id):
+            raise ChatError("Conversation not found.", 404)
         async with self.submission:
-            await self.delete_threads([thread_id])
-
-    async def delete_threads(self, thread_ids):
-        """Check all targets before deleting any. Caller holds the submission lock."""
-        targets = []
-        for thread_id in thread_ids:
+            if await asyncio.to_thread(is_chat_deleted, thread_id):
+                return
             server, row, location = await self.route(thread_id, writing=True)
             if location == "embedded":
                 raise ChatError("Close this conversation in its original Codex client before deleting it.")
@@ -568,22 +781,34 @@ class Chat:
                 if Path(thread.get("cwd") or "/").resolve().is_relative_to((RUNTIME / "mail-desk-codex").resolve()):
                     raise ChatError("This conversation is managed by Mail Desk.")
                 if thread.get("parentThreadId") or isinstance(thread.get("source"), dict) and "subAgent" in thread["source"]:
-                    raise ChatError("Delete the parent conversation to remove its spawned sessions.")
+                    raise ChatError("Spawned sessions cannot be deleted from AgentHop.")
                 if thread["status"]["type"] == "active":
                     raise ChatError("Wait for this turn to finish or stop it before deleting the chat.")
-            targets.append((server.path, thread_id))
-        deleted = []
-        try:
-            for path, thread_id in targets:
-                async with connect(path) as (client, _):
+                try:
                     await client.request("thread/delete", threadId=thread_id)
-                    deleted.append(thread_id)
-        except (RpcError, ChatError, *IO_ERRORS) as error:
-            if deleted:
-                raise PartialDeletion(deleted, error) from error
-            raise
-        finally:
+                except RpcError as error:
+                    if str(error) != f"cannot delete thread {thread_id}: forked history still references it":
+                        raise
+                    # The fork reads its inherited history from this thread's on-disk data.
+                    await asyncio.to_thread(retain_deleted_chat, thread_id)
             self.refreshed = -60
+            try:
+                await asyncio.to_thread((CHAT_ARCHIVE / thread_id).unlink, missing_ok=True)
+                await asyncio.to_thread(refinement.forget, RUNTIME, thread_id)
+            except (OSError, sqlite3.Error):
+                pass
+
+    async def unarchive(self, thread_id):
+        async with self.submission:
+            row = (await asyncio.to_thread(saved_threads, thread_id)).get(thread_id)
+            if row is None:
+                raise ChatError("No saved conversation found to unarchive.", 404)
+            if row["archived"]:
+                server, _, _ = await self.route(thread_id, writing=True)
+                async with connect(server.path) as (client, _):
+                    await client.request("thread/unarchive", threadId=thread_id)
+                self.refreshed = -60
+            await asyncio.to_thread((CHAT_ARCHIVE / thread_id).unlink, missing_ok=True)
 
     async def run_queue(self, thread_id):
         async with self.submission:

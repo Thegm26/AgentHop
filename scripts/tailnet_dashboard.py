@@ -23,13 +23,13 @@ from agenthop.api import app as dashboard
 from agenthop.desktop import account_enabled, expected_unblock_at, sorted_accounts
 from agenthop.service import recommend_account
 from browser_terminal import bridge
-from codex_chat import ChatError, IO_ERRORS, PartialDeletion, RpcError, THREAD_ID, chat
+from codex_chat import ChatError, IO_ERRORS, RpcError, THREAD_ID, archive_chat, chat, is_chat_archived
+from desktop_controls import desktop_controls
 from live_terminals import live_terminals
 from phone_terminal import resume, revision, terminal
 from session_control import control
-from session_deletion import dependent_forks
 from session_overview import overview
-from session_resume import resume_selected
+from session_resume import ForkAvailable, resume_selected
 
 
 ORIGIN = os.environ["AGENTHOP_TAILNET_ORIGIN"].rstrip("/")
@@ -51,7 +51,7 @@ TERMINAL_FILES = {
     "/codex/addon-fit.mjs": "node_modules/@xterm/addon-fit/lib/addon-fit.mjs",
 }
 CHAT_FILES = {"/chat": "chat.html", "/chat/chat.css": "chat.css", "/chat/chat.mjs": "chat.mjs"}
-CHAT_ROUTE = re.compile(r"/chat/api/threads(?:/([0-9a-f-]{36})(?:/(send|stop|run-queue|delete))?)?")
+CHAT_ROUTE = re.compile(r"/chat/api/threads(?:/([0-9a-f-]{36})(?:/(send|stop|run-queue|delete|archive|unarchive))?|/(stop))?")
 USAGE_LOCK = asyncio.Lock()
 usage_refreshed = -300.0
 
@@ -111,7 +111,15 @@ def paired_login(headers, *, terminal_access=False):
 
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
-        await dashboard(scope, receive, send)
+        async def receive_lifespan():
+            event = await receive()
+            if event["type"] == "lifespan.startup":
+                control.recover()
+            elif event["type"] == "lifespan.shutdown":
+                await control.shutdown()
+            return event
+
+        await dashboard(scope, receive_lifespan, send)
         return
     headers = scope["headers"]
     identities = [value.decode("latin-1").casefold() for key, value in headers if key == b"tailscale-user-login"]
@@ -156,11 +164,31 @@ async def app(scope, receive, send):
     elif method == "GET" and path == "/chat/api/model":
         response = await chat_response(Request(scope, receive), None, "model")
     elif match := CHAT_ROUTE.fullmatch(path):
-        response = await chat_response(Request(scope, receive), *match.groups())
+        thread_id, action, draft_action = match.groups()
+        response = await chat_response(Request(scope, receive), thread_id, action or draft_action)
     elif method == "GET" and path == "/codex/session":
         allowed = await run_in_threadpool(paired_login, headers, terminal_access=True)
         response = JSONResponse({"ok": allowed}, status_code=200 if allowed else 401,
                                 headers={"Cache-Control": "no-store"})
+    elif method in {"GET", "POST"} and path == "/api/desktop-controls":
+        if not STANDALONE and not await run_in_threadpool(paired_login, headers, terminal_access=True):
+            response = JSONResponse({"detail": "Unlock terminal access to use desktop controls."}, status_code=401)
+        else:
+            try:
+                action = None
+                if method == "POST":
+                    data = await chat_payload(Request(scope, receive))
+                    action = data.get("action")
+                    if action not in ("hide", "restore"):
+                        raise ChatError("Choose to hide or restore the desktop.", 400)
+                response = JSONResponse(await run_in_threadpool(desktop_controls, action),
+                                        headers={"Cache-Control": "no-store"})
+            except ChatError as error:
+                response = JSONResponse({"detail": str(error)}, status_code=error.status)
+            except ValueError as error:
+                response = JSONResponse({"detail": str(error)}, status_code=409)
+            except (OSError, SubprocessError):
+                response = JSONResponse({"detail": "Desktop controls failed. Retry from Master View."}, status_code=503)
     elif method == "GET" and path == "/api/session-overview":
         try:
             response = JSONResponse(await overview(), headers={"Cache-Control": "no-store"})
@@ -190,9 +218,12 @@ async def app(scope, receive, send):
         else:
             try:
                 data = await chat_payload(Request(scope, receive))
-                result = await resume_selected(codex_adapter(), data.get("session"), data.get("account"))
+                result = await resume_selected(codex_adapter(), data.get("session"), data.get("account"),
+                                               fork_request=data.get("forkRequest"))
                 response = JSONResponse(result, status_code=200 if result["status"] == "connected" else 202,
                                         headers={"Cache-Control": "no-store"})
+            except ForkAvailable as error:
+                response = JSONResponse({"detail": str(error), "canFork": True}, status_code=error.status)
             except ChatError as error:
                 response = JSONResponse({"detail": str(error)}, status_code=error.status)
             except (OSError, sqlite3.Error):
@@ -238,12 +269,14 @@ async def app(scope, receive, send):
     await response(scope, receive, send)
 
 
-async def chat_payload(request):
+async def chat_payload(request, *, allow_empty=False):
     payload = bytearray()
     async for chunk in request.stream():
         payload.extend(chunk)
         if len(payload) > 64000:
             raise ChatError("Message is too long.", 413)
+    if allow_empty and not payload:
+        return {}
     try:
         data = json.loads(payload)
     except (ValueError, UnicodeError) as error:
@@ -258,50 +291,60 @@ async def chat_response(request, thread_id, action):
     try:
         if request.method == "GET" and action == "model":
             result = await chat.draft_model()
-        elif request.method == "GET" and not thread_id:
+        elif request.method == "GET" and not thread_id and not action:
             result = {"threads": await chat.roster()}
-        elif request.method == "GET" and action == "delete":
-            result = {"forks": await run_in_threadpool(dependent_forks, thread_id)}
         elif request.method == "GET" and not action:
             cursor = request.query_params.get("cursor")
             if cursor and len(cursor) > 4000:
                 raise ChatError("Invalid page cursor.", 400)
             result = await chat.read(thread_id, cursor)
+            if not cursor:
+                result["queue"].extend(control.pending(thread_id))
+                result["refining"] = thread_id in control.refining
+                result["archived_in_agenthop"] = await run_in_threadpool(is_chat_archived, thread_id)
             result["turn_error"] = control.errors.get(thread_id)
-        elif request.method == "POST" and (not thread_id or action == "send"):
+        elif request.method == "POST" and (not (thread_id or action) or action == "send"):
             data = await chat_payload(request)
             message, request_id = data.get("text"), data.get("requestId")
             if not isinstance(message, str) or not message.strip() or len(message) > 16000:
                 raise ChatError("Enter a message of up to 16,000 characters.", 400)
             if not isinstance(request_id, str) or not THREAD_ID.fullmatch(request_id):
                 raise ChatError("Invalid message ID.", 400)
-            if thread_id:
-                result = await control.send(thread_id, message, request_id)
-            else:
-                result = await control.start(message, request_id)
+            result = await control.submit(thread_id, message, request_id)
         elif request.method == "POST" and action == "stop":
-            await chat.stop(thread_id)
-            result = {"ok": True}
+            data = await chat_payload(request, allow_empty=True)
+            request_id = data.get("requestId")
+            if request_id is not None:
+                if not isinstance(request_id, str) or not THREAD_ID.fullmatch(request_id):
+                    raise ChatError("Invalid message ID.", 400)
+                result = await control.stop_submission(thread_id, request_id)
+            elif thread_id:
+                result = await control.stop(thread_id)
+            else:
+                raise ChatError("A draft needs a message ID to stop.", 400)
         elif request.method == "POST" and action == "run-queue":
-            await chat.run_queue(thread_id)
+            if control.pending(thread_id):
+                control.advance(thread_id)
+            else:
+                await chat.run_queue(thread_id)
             result = {"ok": True}
+        elif request.method == "POST" and action == "archive":
+            await run_in_threadpool(archive_chat, thread_id)
+            result = {"archived_in_agenthop": True}
+        elif request.method == "POST" and action == "unarchive":
+            await chat.unarchive(thread_id)
+            result = {"archived": False, "archived_in_agenthop": False}
         elif request.method == "POST" and action == "delete":
             data = await chat_payload(request)
             if data.get("confirm") != thread_id:
                 raise ChatError("Confirm the exact chat before deleting it.", 400)
-            forks = data.get("forks")
-            if forks is None:
-                await control.delete(thread_id)
-                result = {"ok": True}
-            elif isinstance(forks, list) and all(isinstance(item, str) and THREAD_ID.fullmatch(item) for item in forks):
-                result = {"ok": True, "deleted": await control.delete_with_forks(thread_id, forks)}
-            else:
-                raise ChatError("Confirm the exact fork IDs before deleting them.", 400)
+            if data.get("forks") not in (None, []):
+                raise ChatError("Reload AgentHop to delete a single chat.", 400)
+            await control.delete(thread_id)
+            result = {"ok": True}
         else:
             raise ChatError("Chat action not found.", 404)
         return JSONResponse(result, headers=headers)
-    except PartialDeletion as error:
-        return JSONResponse({"detail": str(error), "deleted": error.deleted}, status_code=error.status, headers=headers)
     except ChatError as error:
         return JSONResponse({"detail": str(error)}, status_code=error.status, headers=headers)
     except RpcError as error:

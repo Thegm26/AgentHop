@@ -16,13 +16,19 @@
     <label class="visually-hidden" for="search">Filter by title, folder, or profile</label>
     <input id="search" type="search" placeholder="Filter by title, folder, or profile" autocomplete="off">
     <p id="roster-status" role="status">Loading conversations…</p>
-    <ul id="conversations"></ul>
+    <p id="roster-archive-status" role="status"></p>
+    <ul id="conversations" class="conversation-list"></ul>
+    <details id="chat-archive">
+      <summary>Archived</summary>
+      <ul id="archived-conversations" class="conversation-list"></ul>
+      <p id="archive-empty" hidden>No archived conversations.</p>
+    </details>
   </aside>
   <main aria-label="Chat">
     <header class="conversation-header">
       <a id="back-to-sessions" href="/agenthop/" hidden>Sessions</a>
       <button id="back" type="button">Chats</button>
-      <div><h2 id="title">Codex</h2><p id="model-name" hidden></p><p id="context"></p></div>
+      <div><h2 id="title" tabindex="-1">Codex</h2><p id="model-name" hidden></p><p id="context"></p></div>
       <button id="new-chat" type="button" hidden>New chat</button>
     </header>
     <div id="timeline" tabindex="0" aria-label="Conversation history">
@@ -34,11 +40,15 @@
       <label class="visually-hidden" for="prompt">Message Codex</label>
       <textarea id="prompt" rows="2" maxlength="16000" placeholder="Message Codex"></textarea>
       <div class="compose-actions">
+        <p id="send-status" class="visually-hidden" role="status" aria-atomic="true"></p>
+        <button id="archive-chat" type="button" hidden>Archive chat</button>
         <button id="resume-chat" class="primary" type="button" hidden>Resume chat</button>
         <button id="latest" type="button" hidden>Latest update</button>
         <button id="run-queue" type="button" hidden>Run queued</button>
         <button id="stop" type="button" hidden>Stop</button>
-        <button id="send" class="primary" type="submit" disabled>Send</button>
+        <button id="send" class="primary" type="submit" disabled>
+          <span class="send-spinner" aria-hidden="true" hidden></span><span id="send-label">Send</span>
+        </button>
       </div>
     </form>
   </main>
