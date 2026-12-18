@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 import codex_chat as engine
+from session_deletion import dependent_forks
 
 
 def tool(name, description, properties, required=()):
@@ -100,6 +101,18 @@ class SessionControl:
             if thread_id in self.jobs:
                 raise engine.ChatError("Wait for this turn to finish or stop it before deleting the chat.")
             await engine.chat.delete(thread_id)
+
+    async def delete_with_forks(self, thread_id, confirmed_forks):
+        async with self.operations, engine.chat.submission:
+            forks = await asyncio.to_thread(dependent_forks, thread_id)
+            ids = [fork["id"] for fork in forks]
+            if sorted(ids) != sorted(confirmed_forks):
+                raise engine.ChatError("The related chats changed. Review the deletion again.")
+            targets = [*ids, thread_id]
+            if any(key in self.jobs for key in targets):
+                raise engine.ChatError("Wait for active work in these chats before deleting them.")
+            await engine.chat.delete_threads(targets)
+            return targets
 
     @staticmethod
     def acceptance():

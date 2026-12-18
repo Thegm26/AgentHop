@@ -35,6 +35,12 @@ class ChatError(Exception):
         self.status = status
 
 
+class PartialDeletion(ChatError):
+    def __init__(self, deleted, error):
+        super().__init__(f"Deleted {len(deleted)} related chats before deletion stopped. {str(error)[:350]}")
+        self.deleted = deleted
+
+
 class RpcError(Exception):
     def __init__(self, payload):
         self.code = payload.get("code")
@@ -546,6 +552,12 @@ class Chat:
 
     async def delete(self, thread_id):
         async with self.submission:
+            await self.delete_threads([thread_id])
+
+    async def delete_threads(self, thread_ids):
+        """Check all targets before deleting any. Caller holds the submission lock."""
+        targets = []
+        for thread_id in thread_ids:
             server, row, location = await self.route(thread_id, writing=True)
             if location == "embedded":
                 raise ChatError("Close this conversation in its original Codex client before deleting it.")
@@ -559,7 +571,18 @@ class Chat:
                     raise ChatError("Delete the parent conversation to remove its spawned sessions.")
                 if thread["status"]["type"] == "active":
                     raise ChatError("Wait for this turn to finish or stop it before deleting the chat.")
-                await client.request("thread/delete", threadId=thread_id)
+            targets.append((server.path, thread_id))
+        deleted = []
+        try:
+            for path, thread_id in targets:
+                async with connect(path) as (client, _):
+                    await client.request("thread/delete", threadId=thread_id)
+                    deleted.append(thread_id)
+        except (RpcError, ChatError, *IO_ERRORS) as error:
+            if deleted:
+                raise PartialDeletion(deleted, error) from error
+            raise
+        finally:
             self.refreshed = -60
 
     async def run_queue(self, thread_id):

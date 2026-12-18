@@ -23,10 +23,11 @@ from agenthop.api import app as dashboard
 from agenthop.desktop import account_enabled, expected_unblock_at, sorted_accounts
 from agenthop.service import recommend_account
 from browser_terminal import bridge
-from codex_chat import ChatError, IO_ERRORS, RpcError, THREAD_ID, chat
+from codex_chat import ChatError, IO_ERRORS, PartialDeletion, RpcError, THREAD_ID, chat
 from live_terminals import live_terminals
 from phone_terminal import resume, revision, terminal
 from session_control import control
+from session_deletion import dependent_forks
 from session_overview import overview
 from session_resume import resume_selected
 
@@ -259,6 +260,8 @@ async def chat_response(request, thread_id, action):
             result = await chat.draft_model()
         elif request.method == "GET" and not thread_id:
             result = {"threads": await chat.roster()}
+        elif request.method == "GET" and action == "delete":
+            result = {"forks": await run_in_threadpool(dependent_forks, thread_id)}
         elif request.method == "GET" and not action:
             cursor = request.query_params.get("cursor")
             if cursor and len(cursor) > 4000:
@@ -286,11 +289,19 @@ async def chat_response(request, thread_id, action):
             data = await chat_payload(request)
             if data.get("confirm") != thread_id:
                 raise ChatError("Confirm the exact chat before deleting it.", 400)
-            await control.delete(thread_id)
-            result = {"ok": True}
+            forks = data.get("forks")
+            if forks is None:
+                await control.delete(thread_id)
+                result = {"ok": True}
+            elif isinstance(forks, list) and all(isinstance(item, str) and THREAD_ID.fullmatch(item) for item in forks):
+                result = {"ok": True, "deleted": await control.delete_with_forks(thread_id, forks)}
+            else:
+                raise ChatError("Confirm the exact fork IDs before deleting them.", 400)
         else:
             raise ChatError("Chat action not found.", 404)
         return JSONResponse(result, headers=headers)
+    except PartialDeletion as error:
+        return JSONResponse({"detail": str(error), "deleted": error.deleted}, status_code=error.status, headers=headers)
     except ChatError as error:
         return JSONResponse({"detail": str(error)}, status_code=error.status, headers=headers)
     except RpcError as error:

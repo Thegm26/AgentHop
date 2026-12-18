@@ -288,7 +288,11 @@
     const options = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
     const response = await fetch(base + path, {...options, cache: "no-store"});
     const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "AgentHop is unavailable.");
+    if (!response.ok) {
+      const error = new Error(data.detail || "AgentHop is unavailable.");
+      error.deleted = data.deleted;
+      throw error;
+    }
     return data;
   }
 
@@ -296,6 +300,15 @@
     slot.pane.remove();
     panes.splice(panes.indexOf(slot), 1);
     if (mobilePane === slot.pane) showMobilePane(null);
+  }
+
+  function removeDeletedChats(ids) {
+    for (const id of ids) deleted.add(id);
+    activeRows = activeRows.filter(row => !deleted.has(row.id));
+    for (const pane of [...panes]) {
+      if (deleted.has(pane.id)) removePane(pane);
+    }
+    $("sessions-status").textContent = activeRows.length || unlinkedTerminals.length ? "" : "No active sessions";
   }
 
   async function deleteChat(slot) {
@@ -315,20 +328,28 @@
       render();
       return;
     }
-    if (!window.confirm(`Permanently delete “${slot.frame.title}” and its spawned sessions? This cannot be undone. Work started in another client during deletion may stop.`)) return;
     slot.busy = true;
-    setStatus(slot, "Deleting chat…");
+    setStatus(slot, "Checking for forks…");
     render();
     try {
-      await request(`${id}/delete`, {confirm: id}, "/agenthop/chat/api/threads/");
-      deleted.add(id);
-      activeRows = activeRows.filter(row => row.id !== id);
-      removePane(slot);
-      $("sessions-status").textContent = activeRows.length || unlinkedTerminals.length ? "" : "No active sessions";
+      const base = "/agenthop/chat/api/threads/";
+      const path = `${id}/delete`;
+      const {forks} = await request(path, undefined, base);
+      const related = forks.length ? "\n\nAlso delete these forks:\n" +
+        forks.map(fork => `• ${fork.title} (${fork.id.slice(-8)})`).join("\n") : "";
+      if (!window.confirm(`Permanently delete “${slot.frame.title}” and its spawned sessions?${related}\n\nThis cannot be undone.`)) {
+        setStatus(slot, "");
+        return;
+      }
+      setStatus(slot, "Deleting chat…");
+      const result = await request(path, {confirm: id, forks: forks.map(fork => fork.id)}, base);
+      removeDeletedChats(result.deleted);
       $("new-session").focus();
       refresh();
     } catch (error) {
+      if (error.deleted?.length) removeDeletedChats(error.deleted);
       setStatus(slot, error.message);
+      refresh();
     } finally {
       slot.busy = false;
       render();
