@@ -11,14 +11,19 @@ const reply = document.getElementById('call-reply');
 const progress = document.getElementById('call-progress');
 const handoffs = document.getElementById('call-handoffs');
 const threads = '/agenthop/chat/api/threads';
+const workReports = '/agenthop/chat/api/nora-work';
 const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. When I give you a clear new, independent work request, start a separate Codex session with the task and return to the call as soon as the handoff is confirmed. Treat discussion and follow-ups as part of this call. Send to or stop an existing session only when I ask. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
 const threadKey = 'agenthop.nora.thread';
+const workKey = 'agenthop.nora.work';
+const reportPlaybackUnavailable = 'Voice playback unavailable. Update shown below.';
 const pauseFrames = 45;
 const trailingFrames = 10;
 const voiceThreshold = 32768 * .012;
 let call;
 let noraThread;
 let micLevel = 0;
+let workScope;
+let lastReport = 0;
 
 function restoreThread() {
   let previous;
@@ -56,6 +61,36 @@ function rememberThread(id) {
   showThread(id);
 }
 
+function workStorage() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      const saved = window[storage].getItem(workKey);
+      if (saved) return saved;
+    } catch { /* Storage may be blocked. */ }
+  }
+}
+
+function saveReportCursor() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      window[storage].setItem(workKey, workScope + ':' + lastReport);
+      return;
+    } catch { /* Keep the cursor in memory when storage is blocked. */ }
+  }
+}
+
+function restoreReports() {
+  const [scope, cursor] = workStorage()?.split(':') || [];
+  if (scope && (!workScope || scope === workScope)) {
+    workScope = scope;
+    lastReport = Math.max(lastReport, Number(cursor) || 0);
+  }
+  if (!workScope) {
+    workScope = crypto.randomUUID();
+    saveReportCursor();
+  }
+}
+
 function showLevel(level) {
   if (level === micLevel) return;
   micLevel = level;
@@ -89,6 +124,7 @@ function finish(message = 'Call ended.') {
   const current = call;
   call = undefined;
   current.abort.abort();
+  clearTimeout(current.workPoll);
   stopSpeaking(current);
   current.mic?.disconnect();
   current.stream?.getTracks().forEach(track => track.stop());
@@ -229,11 +265,11 @@ function playSpeech(current, speech, audio) {
   });
 }
 
-async function speak(current, text) {
+async function speak(current, text, {report = false} = {}) {
   stopSpeaking(current);
-  const speech = {abort: new AbortController()};
+  const speech = {abort: new AbortController(), report};
   current.speech = speech;
-  show(reply, 'Nora: ' + text);
+  if (!report) show(reply, 'Nora: ' + text);
   interrupt.hidden = false;
   const chunks = speechChunks(text);
   let message = 'Listening…';
@@ -250,7 +286,7 @@ async function speak(current, text) {
       if (current.speech !== speech) return;
     }
   } catch {
-    message = 'Voice playback unavailable. Reply shown below.';
+    message = report ? reportPlaybackUnavailable : 'Voice playback unavailable. Reply shown below.';
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
@@ -363,19 +399,19 @@ function separateTask(text) {
 
 function postVoice(current, path, text, requestId, worker = false) {
   return request(current, path, {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope},
     body: JSON.stringify({text, requestId, voice: true, ...(worker ? {worker} : {})}),
   });
 }
 
 async function startSeparateWork(current, task) {
+  current.launches++;
   const item = document.createElement('li');
   item.textContent = 'Starting a separate session…';
   handoffs.hidden = false;
   handoffs.prepend(item);
   try {
-    const result = await postVoice(current, threads, 'Work on this request here as a separate task.\n\n' + task,
-      crypto.randomUUID(), true);
+    const result = await postVoice(current, threads, task, crypto.randomUUID(), true);
     if (call !== current) return;
     if (!result.id) {
       item.textContent = result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.';
@@ -387,12 +423,78 @@ async function startSeparateWork(current, task) {
     link.target = '_blank';
     link.rel = 'noopener';
     link.textContent = task;
-    item.replaceChildren(result.turn ? 'Started · ' : 'Submitted · ', link);
-    announceHandoff(current, result.turn ? 'I started a separate Codex session.' : 'I submitted the task to a separate Codex session.');
+    item.replaceChildren(result.turn ? 'Started · ' : result.queued ? 'Queued · ' : 'Submitted · ', link);
+    const receipt = result.turn ? 'I started a separate Codex session.' :
+      result.queued ? 'The task is queued.' : 'I submitted the task to a separate Codex session.';
+    announceHandoff(current, receipt);
   } catch (error) {
     if (call !== current) return;
     item.textContent = 'Session start could not be confirmed. ' + error.message;
     announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.');
+  } finally {
+    current.launches--;
+  }
+}
+
+function canReport(current) {
+  return call === current && !current.pending && !current.voiced && !current.latest &&
+    !current.launches && !current.speech;
+}
+
+function presentReport(current, report) {
+  if (!canReport(current)) return;
+  restoreReports();
+  const {id, thread, text, label, status} = report;
+  const acknowledge = () => {
+    const headers = {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope};
+    void request(current, workReports, {method: 'POST', headers, body: JSON.stringify({id})}).catch(() => {});
+  };
+  if (id <= lastReport) {
+    acknowledge();
+    return;
+  }
+
+  const item = document.createElement('li');
+  const link = document.createElement('a');
+  link.href = '/agenthop/chat#' + encodeURIComponent(thread);
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = label;
+  item.append(link, ' · ' + text);
+  handoffs.prepend(item);
+  handoffs.hidden = false;
+  lastReport = id;
+  saveReportCursor();
+  acknowledge();
+
+  const spoken = status === 'completed' ? 'Codex update. ' + text : text;
+  if (current.audio.state && current.audio.state !== 'running') {
+    listen(current, reportPlaybackUnavailable);
+    return {};
+  }
+  return {playback: speak(current, spoken, {report: true})};
+}
+
+async function watchWork(current) {
+  try {
+    const headers = {'X-AgentHop-Nora': workScope};
+    const {reports} = await request(current, workReports, {headers});
+    for (const report of reports) {
+      if (!canReport(current)) break;
+      const present = () => presentReport(current, report);
+      // Share the browser's delivery cursor across Nora windows when Web Locks are available.
+      const delivery = navigator.locks
+        ? await navigator.locks.request(workKey, {signal: current.abort.signal}, present)
+        : present();
+      if (delivery) {
+        await delivery.playback;
+        break;
+      }
+    }
+  } catch {
+    // Reconnect quietly without changing the state of the call or the microphone.
+  } finally {
+    if (call === current) current.workPoll = setTimeout(() => void watchWork(current), 1500);
   }
 }
 
@@ -492,8 +594,9 @@ async function start() {
     return;
   }
   noraThread = restoreThread();
+  restoreReports();
   const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(),
-    transcriptions: Promise.resolve(), pending: 0};
+    transcriptions: Promise.resolve(), pending: 0, launches: 0};
   call = current;
   toggle.textContent = 'End call';
   toggle.setAttribute('data-active', '');
@@ -507,6 +610,11 @@ async function start() {
   showState('idle', 'Waiting for microphone…');
   try {
     current.audio = new Audio();
+    current.audio.addEventListener?.('statechange', () => {
+      if (call !== current || !current.speech?.report || current.audio.state === 'running') return;
+      stopSpeaking(current);
+      listen(current, reportPlaybackUnavailable);
+    });
     const frameBytes = 2 * Math.round(current.audio.sampleRate / 50);
     current.maxFrames = Math.min(1000, Math.floor((4 * 1024 * 1024 - 44) / frameBytes));
     await current.audio.resume();
@@ -532,6 +640,7 @@ async function start() {
     mute.disabled = false;
     showMic('live');
     listen(current, current.thread ? 'Resumed. Listening…' : 'Listening…');
+    current.workPoll = setTimeout(() => void watchWork(current), 1500);
   } catch (error) {
     if (call === current) finish(error.name === 'NotAllowedError' ? 'Allow microphone access and start the call again.' : 'Could not open the microphone.');
   }

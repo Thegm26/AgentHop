@@ -8,19 +8,21 @@ const sessions = readFileSync('../scripts/agenthop_phone/sessions.js', 'utf8')
 const transcribe = '/agenthop/chat/api/transcribe'
 const speak = '/agenthop/chat/api/speak'
 const threads = '/agenthop/chat/api/threads'
+const workReports = '/agenthop/chat/api/nora-work'
 const threadKey = 'agenthop.nora.thread'
 
 function noraPage() {
   return new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/?view=nora' })
 }
 
-async function openCall(window, fetch) {
+async function openCall(window, fetch, audioState = 'running') {
   const { document } = window
   const playback = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() }
   const track = { addEventListener: vi.fn(), stop: vi.fn() }
   let microphone
   window.fetch = fetch
   window.AudioContext = class {
+    state = audioState
     sampleRate = 48000
     audioWorklet = { addModule: async () => {} }
     resume = async () => {}
@@ -86,6 +88,95 @@ test('Masterview opens and refocuses a separate Nora window', () => {
     launcher.click()
     expect(window.open).toHaveBeenCalledExactlyOnceWith(launcher.href, 'AgentHopNora', 'popup,width=500,height=680')
     expect(focus).toHaveBeenCalledTimes(2)
+  } finally {
+    window.close()
+  }
+})
+
+test('work reports wait for Nora’s reply, can be interrupted, and survive a lost acknowledgement', async () => {
+  const { window } = noraPage()
+  const setTimeout = window.setTimeout.bind(window)
+  window.setTimeout = (fn, delay) => setTimeout(fn, delay === 1500 ? 25 : delay)
+  const speech = []
+  let launch
+  let releaseReply
+  const replyWaiting = new Promise(resolve => { releaseReply = resolve })
+  const reports = [{ id: 1, thread: 'worker-id', label: 'Update the guide',
+    text: 'I updated the guide.', status: 'completed' }]
+  const fetch = vi.fn(async (path, options) => {
+    if (path === workReports) {
+      return options.method === 'POST' ? response({}, 503) : response({ reports: launch ? reports : [] })
+    }
+    if (path === transcribe) return response({ text: 'Update the guide.' })
+    if (path === threads) {
+      launch = { request: JSON.parse(options.body), scope: options.headers['X-AgentHop-Nora'] }
+      return response({ id: 'existing-call' })
+    }
+    if (path === threads + '/existing-call') {
+      await replyWaiting
+      return response({ state: 'idle', flags: [], items: [
+        { kind: 'userMessage', client_id: launch.request.requestId },
+        { kind: 'agentMessage', phase: 'final_answer', text: 'I started the work.' },
+      ] })
+    }
+    if (path === speak) {
+      speech.push(JSON.parse(options.body).text)
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+    }
+    throw new Error('Unexpected request: ' + path)
+  })
+
+  try {
+    const { byId, feed, playback, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(fetch.mock.calls.some(([path, options]) =>
+      path === workReports && options.headers['X-AgentHop-Nora'] === launch?.scope)).toBe(true))
+    expect(speech).toEqual([])
+    releaseReply()
+    await vi.waitFor(() => expect(playback.start).toHaveBeenCalledTimes(1))
+    expect(speech).toEqual(['I started the work.'])
+    playback.onended()
+    await vi.waitFor(() => expect(playback.start).toHaveBeenCalledTimes(2))
+    expect(speech[1]).toBe('Codex update. I updated the guide.')
+    expect(byId('call-handoffs').querySelector('a').getAttribute('href')).toBe('/agenthop/chat#worker-id')
+    byId('call-interrupt').click()
+    expect(playback.stop).toHaveBeenCalledOnce()
+    byId('call-toggle').click()
+    byId('call-toggle').click()
+    await vi.waitFor(() => expect(status()).toBe('Resumed. Listening…'))
+    await vi.waitFor(() => expect(fetch.mock.calls.filter(([path, options]) =>
+      path === workReports && options.method === 'POST').length).toBeGreaterThan(1))
+    expect(speech).toHaveLength(2)
+    expect(byId('call-handoffs').children).toHaveLength(1)
+  } finally {
+    window.close()
+  }
+})
+
+test('shows a restored work report when the browser suspends audio', async () => {
+  const { window } = noraPage()
+  const setTimeout = window.setTimeout.bind(window)
+  window.setTimeout = (fn, delay) => setTimeout(fn, delay === 1500 ? 25 : delay)
+  window.localStorage.setItem('agenthop.nora.work', 'saved-scope:0')
+  let releaseReport
+  const ready = new Promise(resolve => { releaseReport = resolve })
+  const fetch = vi.fn(async (path, options) => {
+    expect(path).toBe(workReports)
+    expect(options.headers['X-AgentHop-Nora']).toBe('saved-scope')
+    await ready
+    return response(options.method === 'POST' ? { ok: true } : {
+      reports: [{ id: 2, thread: 'worker-id', label: 'Publish the report',
+        text: 'Codex needs approval to continue.', status: 'waitingOnApproval' }],
+    })
+  })
+  try {
+    const { byId, playback, status } = await openCall(window, fetch, 'suspended')
+    releaseReport()
+    await vi.waitFor(() => expect(byId('call-handoffs').textContent)
+      .toBe('Publish the report · Codex needs approval to continue.'))
+    expect(status()).toBe('Voice playback unavailable. Update shown below.')
+    expect(playback.start).not.toHaveBeenCalled()
   } finally {
     window.close()
   }
