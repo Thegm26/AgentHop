@@ -112,11 +112,11 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
 #resume-all-status:empty { display: none; }
 #system-resources { padding: .65rem 0; border-top: 1px solid #40545c; font-size: .85rem; }
 #system-resources h2 { margin: 0 0 .35rem; font-size: .98rem; }
-#system-resources h3 { margin: .55rem 0 .1rem; font-size: .8rem; color: #b7c9d0; }
 #system-resources dl div { padding: .05rem 0; }
 #system-resources dt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #system-resources dd { flex-shrink: 0; }
 #system-resources dd[data-high] { color: #ffc6bc; font-weight: 700; }
+#system-resources .resource-consumer { padding-left: .5rem; font-size: .8rem; color: #b7c9d0; }
 #resources-status { margin: 0; }
 #resources-status:empty { display: none; }
 #account-menu, #board-archive { margin: 0; }

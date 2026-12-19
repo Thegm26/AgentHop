@@ -354,31 +354,41 @@
     return data;
   }
 
-  function resourceRows(id, rows, unit, highlight = false) {
-    $(id).replaceChildren(...rows.map(([name, value]) => {
+  function renderResources(data) {
+    const highLoad = 85;
+    function resourceRow(name, value, unit) {
       const row = document.createElement("div");
       const label = document.createElement("dt");
       const amount = document.createElement("dd");
       label.textContent = name;
       label.title = name;
       amount.textContent = value == null ? "—" : `${value}${unit}`;
-      if (highlight && value >= 85) amount.dataset.high = "";
       row.append(label, amount);
       return row;
-    }));
+    }
+    const rows = [];
+    for (const [name, value] of Object.entries(data.metrics)) {
+      const row = resourceRow(name, value, "%");
+      rows.push(row);
+      if (value == null || value < highLoad) continue;
+      row.lastElementChild.dataset.high = "";
+      const top = name === "CPU" ? data.cpu[0] : name === "RAM" ? data.ram[0] : null;
+      if (top) {
+        const consumer = resourceRow(top.name, top.value, name === "CPU" ? "%" : " MB");
+        consumer.className = "resource-consumer";
+        rows.push(consumer);
+      }
+    }
+    $("resources-metrics").replaceChildren(...rows);
   }
 
   async function refreshResources() {
     try {
       const data = await request("system-resources");
-      resourceRows("resources-metrics", Object.entries(data.metrics), "%", true);
-      resourceRows("resources-cpu", data.cpu.map(row => [row.name, row.value]), "%");
-      resourceRows("resources-ram", data.ram.map(row => [row.name, row.value]), " MB");
-      $("resources-consumers").hidden = false;
+      renderResources(data);
       $("resources-status").textContent = "";
     } catch {
-      for (const id of ["resources-metrics", "resources-cpu", "resources-ram"]) $(id).replaceChildren();
-      $("resources-consumers").hidden = true;
+      $("resources-metrics").replaceChildren();
       $("resources-status").textContent = "Unavailable";
     } finally {
       setTimeout(() => { if (document.hidden) waitForResourceVisibility(); else refreshResources(); }, 5000);
