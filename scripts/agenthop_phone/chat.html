@@ -39,15 +39,12 @@
       <p id="chat-status" role="status"></p>
       <label class="visually-hidden" for="prompt">Message Codex</label>
       <textarea id="prompt" rows="2" maxlength="16000" placeholder="Message Codex"></textarea>
-      <p id="voice-status" class="visually-hidden" role="status" aria-atomic="true"></p>
       <div class="compose-actions">
         <p id="send-status" class="visually-hidden" role="status" aria-atomic="true"></p>
         <button id="archive-chat" type="button" hidden>Archive chat</button>
         <button id="latest" type="button" hidden>Latest update</button>
         <button id="run-queue" type="button" hidden>Run queued</button>
         <button id="stop" type="button" hidden>Stop</button>
-        <button id="cancel-dictation" type="button" hidden>Cancel dictation</button>
-        <button id="dictate" type="button" hidden>Record</button>
         <button id="send" class="primary" type="submit" disabled>
           <span class="send-spinner" aria-hidden="true" hidden></span><span id="send-label">Send</span>
         </button>

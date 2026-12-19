@@ -1,6 +1,8 @@
 import importlib
 import json
 import sqlite3
+import wave
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -78,6 +80,64 @@ def test_voice_recording_checks_access_format_and_size(monkeypatch, dashboard):
     assert response.status_code == 200
     assert response.json() == {"text": "Dictated draft."}
     assert calls == [(b"audio", "matroska")]
+
+
+@pytest.mark.parametrize("configured, expected", [(None, "base"), ("small.en", "small.en")])
+def test_voice_model_selection(monkeypatch, dashboard, configured, expected):
+    import voice_transcription
+
+    faster_whisper = pytest.importorskip("faster_whisper")
+    if configured is None:
+        monkeypatch.delenv("AGENTHOP_VOICE_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("AGENTHOP_VOICE_MODEL", configured)
+
+    def load(name, **options):
+        assert options == {"device": "cpu", "compute_type": "int8", "cpu_threads": 4, "local_files_only": True}
+        return name
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", load)
+    assert voice_transcription.model.__wrapped__() == expected
+
+
+@pytest.mark.parametrize("language", [None, "en"])
+def test_voice_transcription_language(monkeypatch, dashboard, language):
+    pytest.importorskip("numpy")
+    import voice_transcription
+
+    if language is None:
+        monkeypatch.delenv("AGENTHOP_VOICE_LANGUAGE", raising=False)
+    else:
+        monkeypatch.setenv("AGENTHOP_VOICE_LANGUAGE", language)
+
+    def decode(samples, **options):
+        assert options == {"language": language, "beam_size": 1, "vad_filter": True}
+        return [SimpleNamespace(text=" Hello.")], None
+
+    monkeypatch.setattr(voice_transcription.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=b"\0\0"))
+    monkeypatch.setattr(voice_transcription, "model", lambda: SimpleNamespace(transcribe=decode))
+    assert voice_transcription.transcribe(b"audio", "wav") == "Hello."
+
+
+def test_neural_voice_returns_browser_wav(monkeypatch, dashboard, tmp_path):
+    import voice_transcription
+
+    numpy = pytest.importorskip("numpy")
+    monkeypatch.setenv("AGENTHOP_TTS_MODEL_DIR", str(tmp_path))
+
+    def create(text, *, voice, lang):
+        assert (text, voice, lang) == ("Hello from Nora.", "af_heart", "en-us")
+        return numpy.array([0, 0.5, -0.5]), 24000
+
+    monkeypatch.setattr(voice_transcription, "speech_model", lambda directory: SimpleNamespace(create=create))
+    client = TestClient(dashboard.app)
+    headers = {"Tailscale-User-Login": "owner@example.test", "Origin": "https://laptop.example.test"}
+    response = client.post("/chat/api/speak", headers=headers, json={"text": "Hello from Nora."})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    with wave.open(BytesIO(response.content), "rb") as audio:
+        assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 24000, 3)
 
 
 def test_desktop_input_inventory_includes_disabled_floating_devices(monkeypatch, dashboard):

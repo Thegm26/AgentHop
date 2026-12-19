@@ -92,6 +92,12 @@ systemctl --user restart agenthop-tailnet.service
 Recordings travel to the AgentHop host over the private HTTPS connection.
 Transcription runs on the host. AgentHop does not save the audio file.
 
+For Nora's neural reply voice, install `.[natural-voice]` in the same
+environment. Download `kokoro-v1.0.int8.onnx` and `voices-v1.0.bin` into one
+directory, set `AGENTHOP_TTS_MODEL_DIR` to that directory for the service
+handling `/chat/api/speak`, and restart it. Reply audio is generated on the host.
+[Kokoro model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0)
+
 ## Onboard a Codex profile
 
 Open the dashboard from the tray and select **Add account**. Enter a profile

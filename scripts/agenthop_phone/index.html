@@ -6,6 +6,7 @@
   <title>Codex sessions · AgentHop</title>
   <link rel="stylesheet" href="/agenthop/phone.css">
   <script defer src="/agenthop/sessions.js"></script>
+  <script type="module" src="/agenthop/call.mjs"></script>
 </head>
 <body>
   <main class="agenthop-home">
@@ -13,6 +14,26 @@
       <button id="mobile-session-back" type="button">All sessions</button>
       <button id="mobile-chat-actions" type="button" aria-expanded="false" aria-controls="board-actions">Actions</button>
       <h1 id="sessions-heading">Codex sessions</h1>
+      <button id="call-toggle" type="button" aria-controls="call-panel" aria-expanded="false" hidden>Talk to Nora</button>
+      <div id="call-panel" role="region" aria-labelledby="call-name" hidden>
+        <div class="call-controls">
+          <div class="call-avatar" aria-hidden="true">
+            <span class="call-avatar-antenna"></span>
+            <span class="call-avatar-face">
+              <span class="call-avatar-eyes"></span>
+              <span class="call-avatar-mouth"></span>
+            </span>
+          </div>
+          <div class="call-identity">
+            <h2 id="call-name">Nora</h2>
+            <p id="call-status" role="status"></p>
+          </div>
+          <button id="call-mute" type="button" disabled>Mute mic</button>
+          <a id="call-chat" target="_blank" rel="noopener" hidden>Open call chat</a>
+        </div>
+        <p id="call-you" hidden></p>
+        <p id="call-reply" aria-live="polite" hidden></p>
+      </div>
     </header>
     <aside class="board-actions" id="board-actions" aria-label="Workspace controls">
       <button id="new-session" class="primary" type="button">New chat</button>
@@ -47,7 +68,7 @@
           <span class="pane-subagents session-note" hidden></span>
           <p class="switch-status session-note" role="status" hidden></p>
         </div>
-        <iframe class="session-chat-frame" title="Codex conversation" allow="microphone 'self'" hidden></iframe>
+        <iframe class="session-chat-frame" title="Codex conversation" hidden></iframe>
       </section>
     </template>
   </main>

@@ -2,15 +2,20 @@
 
 import asyncio
 import logging
+import os
 import subprocess
+import wave
 from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 MAX_BYTES = 4 * 1024 * 1024
-FORMATS = {"audio/webm": "matroska", "audio/ogg": "ogg", "audio/mp4": "mov"}
+FORMATS = {"audio/webm": "matroska", "audio/ogg": "ogg", "audio/mp4": "mov", "audio/wav": "wav"}
 logger = logging.getLogger(__name__)
 busy = False
 
@@ -19,7 +24,8 @@ busy = False
 def model():
     from faster_whisper import WhisperModel
 
-    return WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True)
+    model_name = os.environ.get("AGENTHOP_VOICE_MODEL") or "base"
+    return WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True)
 
 
 def transcribe(audio, container):
@@ -34,8 +40,55 @@ def transcribe(audio, container):
     if not pcm:
         return ""
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
-    segments, _ = model().transcribe(samples, beam_size=3, vad_filter=True)
+    segments, _ = model().transcribe(
+        samples,
+        language=os.environ.get("AGENTHOP_VOICE_LANGUAGE") or None,
+        beam_size=1 if container == "wav" else 3,
+        vad_filter=True,
+    )
     return " ".join(segment.text.strip() for segment in segments).strip()
+
+
+@lru_cache(maxsize=1)
+def speech_model(directory):
+    import onnxruntime
+    from kokoro_onnx import Kokoro
+
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = 4
+    session = onnxruntime.InferenceSession(
+        str(directory / "kokoro-v1.0.int8.onnx"), sess_options=options, providers=["CPUExecutionProvider"],
+    )
+    return Kokoro.from_session(session, str(directory / "voices-v1.0.bin"))
+
+
+def synthesize(text):
+    model_directory = os.environ.get("AGENTHOP_TTS_MODEL_DIR")
+    if model_directory:
+        import numpy as np
+
+        try:
+            samples, sample_rate = speech_model(Path(model_directory)).create(text, voice="af_heart", lang="en-us")
+        except Exception as exc:
+            logger.exception("AgentHop neural speech synthesis failed")
+            raise RuntimeError("Could not synthesize AgentHop speech") from exc
+        pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+        buffer = BytesIO()
+        with wave.open(buffer, "wb") as audio:
+            audio.setparams((1, 2, sample_rate, len(pcm), "NONE", "not compressed"))
+            audio.writeframes(pcm.tobytes())
+        return buffer.getvalue()
+
+    with NamedTemporaryFile(mode="w", encoding="utf-8") as script, NamedTemporaryFile() as output:
+        script.write(text)
+        script.flush()
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+             "-i", f"flite=textfile={script.name}:voice=slt", "-t", "45",
+             "-f", "wav", output.name],
+            capture_output=True, check=True, timeout=10,
+        )
+        return output.read()
 
 
 async def recording_response(request):

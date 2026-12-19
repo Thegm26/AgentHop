@@ -161,9 +161,9 @@ class SessionControl:
             options.update(dynamicTools=TOOLS, developerInstructions=INSTRUCTIONS, model=engine.MASTERVIEW_MODEL)
         return (await client.request("thread/start", **options))["thread"]
 
-    async def submit(self, thread_id, message, request_id):
+    async def submit(self, thread_id, message, request_id, *, voice=False):
         key = (thread_id, request_id)
-        submission = self.submissions.setdefault(key, engine.PromptSubmission())
+        submission = self.submissions.setdefault(key, engine.PromptSubmission(voice=voice))
         if submission.result is None and not submission.cancelled:
             operation = self.send(thread_id, message, request_id, submission) if thread_id else (
                 self.start(message, request_id, submission))
@@ -354,7 +354,10 @@ class SessionControl:
                 try:
                     submission.check()
                     if creating:
-                        prepared, status = await submission.prepare(engine.refinement.refine, message, list, daemon.home)
+                        if submission.voice:
+                            prepared, status = message, "unchanged"
+                        else:
+                            prepared, status = await submission.prepare(engine.refinement.refine, message, list, daemon.home)
                         submission.check()
                         thread_id = (await self.open_thread(client, engine.HOME, True))["id"]
                         self.new_threads.add(thread_id)
@@ -369,7 +372,9 @@ class SessionControl:
                         options = {"developerInstructions": INSTRUCTIONS} if location == "saved" else {}
                         await client.request("thread/resume", threadId=thread_id, excludeTurns=True, **options)
                         self.refining[thread_id] = (submission, accepted)
-                        prepared = await submission.prepare(engine.prepare_message, thread_id, request_id, message, daemon.home)
+                        prepared = message
+                        if not submission.voice:
+                            prepared = await submission.prepare(engine.prepare_message, thread_id, request_id, message, daemon.home)
                     turn_options = {"model": engine.MASTERVIEW_MODEL, "effort": engine.MASTERVIEW_EFFORT}
                     if not creating and location == "live":
                         # The running thread may predate the current developer instructions.

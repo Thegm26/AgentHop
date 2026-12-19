@@ -27,123 +27,12 @@ const deleting = new Set();
 let messageSignature = '';
 let pendingDraft;
 let lastAutoCommand;
-let dictation;
-const canDictate = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
-
-function voiceStatus(message = '') {
-  const status = $('voice-status');
-  status.textContent = message;
-  status.classList.toggle('visually-hidden', !message);
-}
-
-function releaseMic(recording) {
-  clearTimeout(recording.timer);
-  recording.stream?.getTracks().forEach(track => track.stop());
-}
-
-function clearDictation() {
-  if (!dictation) return;
-  const recording = dictation;
-  dictation = undefined;
-  recording.upload.abort();
-  if (recording.recorder?.state === 'recording') recording.recorder.stop();
-  releaseMic(recording);
-}
-
-async function addTranscript(recording) {
-  releaseMic(recording);
-  if (dictation !== recording) return;
-  recording.phase = 'transcribing';
-  voiceStatus('Transcribing…');
-  buttons();
-  try {
-    const blob = new Blob(recording.chunks, {type: recording.recorder.mimeType});
-    if (!blob.size) throw new Error('No audio was recorded. Try again.');
-    const response = await fetch('/agenthop/chat/api/transcribe', {
-      method: 'POST', body: blob, signal: recording.upload.signal,
-      credentials: 'omit', cache: 'no-store',
-    });
-    const result = await response.json();
-    if (dictation !== recording) return;
-    if (!response.ok) throw new Error(result.detail || 'Transcription failed. Try again.');
-    if (!result.text) throw new Error('No speech detected. Try again.');
-    const prompt = $('prompt');
-    const separator = prompt.value && !/\s$/.test(prompt.value) ? ' ' : '';
-    const available = prompt.maxLength - prompt.value.length - separator.length;
-    if (available < result.text.length) throw new Error('Transcript is too long for this draft. Make room and try again.');
-    prompt.value += separator + result.text;
-    voiceStatus('Transcript added.');
-  } catch (error) {
-    if (dictation === recording) voiceStatus(error instanceof TypeError ? 'Could not reach AgentHop. Try again.' : error.message);
-  } finally {
-    if (dictation === recording) {
-      clearDictation();
-      buttons();
-    }
-  }
-}
-
-async function toggleDictation() {
-  if (dictation?.phase === 'recording') {
-    dictation.recorder.stop();
-    releaseMic(dictation);
-    dictation.phase = 'finishing';
-    buttons();
-    return;
-  }
-  if ($('dictate').disabled) return;
-  const recording = {phase: 'opening', chunks: [], upload: new AbortController()};
-  dictation = recording;
-  voiceStatus('Waiting for microphone…');
-  buttons();
-  try {
-    recording.stream = await navigator.mediaDevices.getUserMedia({audio: true});
-    if (dictation !== recording) {
-      releaseMic(recording);
-      return;
-    }
-    const mimeType = ['audio/webm', 'audio/mp4', 'audio/ogg'].find(type => MediaRecorder.isTypeSupported(type));
-    const recorder = new MediaRecorder(recording.stream, {mimeType, audioBitsPerSecond: 32000});
-    recording.recorder = recorder;
-    recorder.addEventListener('dataavailable', event => recording.chunks.push(event.data));
-    recorder.addEventListener('stop', () => addTranscript(recording));
-    recorder.addEventListener('error', () => {
-      if (dictation !== recording) return;
-      clearDictation();
-      voiceStatus('Recording failed. Try again.');
-      buttons();
-    });
-    recorder.start();
-    recording.phase = 'recording';
-    recording.timer = setTimeout(toggleDictation, 90_000);
-    voiceStatus('Recording · up to 90 seconds');
-  } catch (error) {
-    if (dictation !== recording) return;
-    clearDictation();
-    voiceStatus(error.name === 'NotAllowedError' ? 'Allow microphone access in your browser and try again.' :
-      error.name === 'NotFoundError' ? 'No microphone found.' : 'Could not start recording. Check your microphone and try again.');
-  }
-  buttons();
-}
-
-function cancelDictation() {
-  clearDictation();
-  voiceStatus();
-  buttons();
-}
-
-$('dictate').addEventListener('click', toggleDictation);
-$('cancel-dictation').addEventListener('click', cancelDictation);
-window.addEventListener('pagehide', clearDictation);
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && dictation?.phase !== 'transcribing') cancelDictation();
-});
 
 async function request(path = '', data, base = api) {
   const options = data === undefined ? {} : {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data),
   };
-  const response = await fetch(base + path, {...options, cache: 'no-store', credentials: 'omit'});
+  const response = await fetch(base + path, {...options, cache: 'no-store'});
   const result = await response.json();
   if (!response.ok) {
     if (response.status === 403) {
@@ -357,18 +246,7 @@ function buttons() {
   $('prompt').disabled = accessDenied || (Boolean(selected) && !detail) || archived || detail?.managed || detail?.read_only;
   $('prompt').hidden = embedded && saved;
   $('send').hidden = embedded && saved;
-  const voiceBlocked = $('prompt').disabled || Boolean(posting) || stopping;
-  if (voiceBlocked && dictation) {
-    clearDictation();
-    voiceStatus();
-  }
-  const recordingVoice = dictation?.phase === 'recording';
-  $('dictate').hidden = !canDictate || $('prompt').disabled;
-  $('dictate').disabled = voiceBlocked || (Boolean(dictation) && !recordingVoice);
-  $('dictate').textContent = recordingVoice ? 'Stop recording' : 'Record';
-  $('dictate').toggleAttribute('data-recording', recordingVoice);
-  $('cancel-dictation').hidden = !dictation;
-  $('send').disabled = $('prompt').disabled || posting || stopping || Boolean(dictation) || !$('prompt').value.trim();
+  $('send').disabled = $('prompt').disabled || posting || stopping || !$('prompt').value.trim();
   const refining = posting === 'send';
   $('send').toggleAttribute('data-refining', refining);
   $('send').querySelector('.send-spinner').hidden = !refining;
@@ -437,8 +315,6 @@ async function refreshChat(older = false) {
 }
 
 function navigate({showDraft = false} = {}) {
-  clearDictation();
-  voiceStatus();
   const target = location.hash.slice(1);
   const embeddedDraft = embedded && target === 'new';
   if (embedded && selected) {
@@ -658,7 +534,6 @@ $('latest').addEventListener('click', () => {
   refreshChat();
 });
 $('back').addEventListener('click', () => {
-  cancelDictation();
   document.body.setAttribute('data-show-list', '');
 });
 function newChat() {
@@ -675,8 +550,6 @@ $('prompt').addEventListener('input', buttons);
 $('search').addEventListener('input', renderRoster);
 window.addEventListener('hashchange', navigate);
 window.addEventListener('message', event => {
-  if (embedded && event.origin === location.origin && event.source === window.parent &&
-      event.data?.type === 'agenthop-hide-chat' && dictation) cancelDictation();
   if (embedded && !selected && event.origin === location.origin && event.source === window.parent &&
       event.data?.type === 'agenthop-account-changed') refreshDraftModel();
 });

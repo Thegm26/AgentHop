@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request as LocalRequest, build_opener
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocket
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +30,7 @@ from phone_terminal import resume, revision, terminal
 from session_control import control
 from session_overview import overview
 from session_resume import ForkAvailable, resume_selected
-from voice_transcription import recording_response
+from voice_transcription import recording_response, synthesize
 
 
 ORIGIN = os.environ["AGENTHOP_TAILNET_ORIGIN"].rstrip("/")
@@ -42,6 +42,7 @@ LOCAL_HTTP = build_opener(ProxyHandler({}))
 PHONE_FILES = {
     "/": "index.html", "/settings": "settings.html", "/phone.css": "phone.css",
     "/phone.js": "phone.js", "/sessions.js": "sessions.js",
+    "/call.mjs": "call.mjs", "/call-mic.mjs": "call-mic.mjs",
 }
 TERMINAL_FILES = {
     "/codex": "codex.html",
@@ -164,6 +165,18 @@ async def app(scope, receive, send):
         })
     elif method == "POST" and path == "/chat/api/transcribe":
         response = await recording_response(Request(scope, receive))
+    elif method == "POST" and path == "/chat/api/speak":
+        try:
+            data = await chat_payload(Request(scope, receive))
+            line = data.get("text")
+            if not isinstance(line, str) or not line.strip() or len(line) > 1600:
+                raise ChatError("Enter up to 1,600 characters for speech.", 400)
+            audio = await run_in_threadpool(synthesize, line)
+            response = Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+        except ChatError as error:
+            response = JSONResponse({"detail": str(error)}, status_code=error.status)
+        except (OSError, RuntimeError, SubprocessError):
+            response = JSONResponse({"detail": "Voice playback is unavailable on the laptop."}, status_code=503)
     elif method == "GET" and path == "/chat/api/model":
         response = await chat_response(Request(scope, receive), None, "model")
     elif match := CHAT_ROUTE.fullmatch(path):
@@ -313,7 +326,10 @@ async def chat_response(request, thread_id, action):
                 raise ChatError("Enter a message of up to 16,000 characters.", 400)
             if not isinstance(request_id, str) or not THREAD_ID.fullmatch(request_id):
                 raise ChatError("Invalid message ID.", 400)
-            result = await control.submit(thread_id, message, request_id)
+            if data.get("voice") is True:
+                result = await control.submit(thread_id, message, request_id, voice=True)
+            else:
+                result = await control.submit(thread_id, message, request_id)
         elif request.method == "POST" and action == "stop":
             data = await chat_payload(request, allow_empty=True)
             request_id = data.get("requestId")

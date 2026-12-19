@@ -180,9 +180,6 @@
 
   function showMobilePane(pane) {
     setMobileActions(false);
-    if (mobilePane && mobilePane !== pane) {
-      mobilePane.querySelector(".session-chat-frame")?.contentWindow?.postMessage({type: "agenthop-hide-chat"}, location.origin);
-    }
     mobilePane?.classList.remove("mobile-selected-pane");
     mobilePane = pane;
     pane?.classList.add("mobile-selected-pane");
