@@ -26,6 +26,7 @@ from browser_terminal import bridge
 from codex_chat import ChatError, IO_ERRORS, RpcError, THREAD_ID, archive_chat, chat, is_chat_archived
 from desktop_controls import desktop_controls
 from live_terminals import live_terminals
+import nora_scene
 from phone_terminal import resume, revision, terminal
 from session_control import control
 from session_overview import overview
@@ -44,6 +45,7 @@ PHONE_FILES = {
     "/": "index.html", "/settings": "settings.html", "/phone.css": "phone.css",
     "/phone.js": "phone.js", "/sessions.js": "sessions.js",
     "/call.mjs": "call.mjs", "/call-mic.mjs": "call-mic.mjs",
+    "/nora.css": "nora.css", "/nora-studio.mjs": "nora-studio.mjs",
 }
 TERMINAL_FILES = {
     "/codex": "codex.html",
@@ -164,6 +166,19 @@ async def app(scope, receive, send):
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": f"default-src 'self'; img-src 'self' data:; frame-ancestors {frame_ancestors}; base-uri 'none'",
         })
+    elif method == "POST" and path == "/nora/api/scene":
+        try:
+            if not STANDALONE and not await run_in_threadpool(paired_login, headers, terminal_access=True):
+                raise ChatError("Unlock terminal access to commit from this device.", 401)
+            data = nora_scene.validate(await chat_payload(Request(scope, receive)))
+            result = await run_in_threadpool(nora_scene.commit, ROOT, data)
+            response = JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
+        except ChatError as error:
+            response = JSONResponse({"detail": str(error)}, status_code=error.status)
+        except ValueError as error:
+            response = JSONResponse({"detail": str(error)}, status_code=400)
+        except RuntimeError as error:
+            response = JSONResponse({"detail": str(error)}, status_code=409)
     elif method == "POST" and path == "/chat/api/transcribe":
         response = await recording_response(Request(scope, receive))
     elif method == "POST" and path == "/chat/api/speak":

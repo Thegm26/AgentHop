@@ -1,0 +1,86 @@
+.nora-window {
+  --nora-ink: #e9f2ee;
+  --nora-muted: #b7c9d0;
+  --nora-peach: #ffc0aa;
+  color: var(--nora-ink);
+}
+.nora-window :focus-visible { outline: 2px solid #ffc0aa; outline-offset: 3px; }
+.nora-window ::selection { background: #ffc0aa; color: #242328; }
+.nora-window .call-avatar {
+  position: relative;
+  overflow: clip;
+  border-color: #3a5557;
+  background: radial-gradient(ellipse at 50% 40%, #345558, #203238 62%, #18262c);
+}
+.nora-window .call-puppet {
+  --puppet-shell: linear-gradient(150deg, #bfebd6, #8fc5b7 58%, #6ea69d);
+  --puppet-joint: #5a8d83;
+}
+.nora-ear {
+  position: absolute;
+  z-index: -1;
+  top: 1.22em;
+  width: .52em;
+  height: 1.1em;
+  border-radius: .55em;
+  background: linear-gradient(160deg, #ffc0aa, #ca918a);
+}
+.nora-ear-left { left: -.32em; transform: rotate(-12deg); }
+.nora-ear-right { right: -.32em; transform: rotate(12deg); }
+.nora-window .puppet-head { isolation: isolate; }
+.nora-signal {
+  position: absolute;
+  inset: auto 0 .37rem;
+  display: flex;
+  justify-content: center;
+  gap: .32rem;
+  color: #bcebd7;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+.nora-signal i { width: .3rem; height: .3rem; border-radius: 50%; background: currentColor; }
+[data-nora-pose="working"] .nora-signal,
+[data-nora-pose="pending"] .nora-signal,
+[data-nora-handoff] .nora-signal { opacity: 1; }
+[data-nora-pose="working"] .nora-signal i { animation: nora-work 260ms ease-out both; }
+[data-nora-pose="working"] .nora-signal i:nth-child(2) { animation-delay: 65ms; }
+[data-nora-pose="working"] .nora-signal i:nth-child(3) { animation-delay: 130ms; }
+:is([data-nora-pose="pending"], [data-nora-handoff]) .nora-signal { color: #ffd597; }
+[data-nora-pose="pending"] .puppet-head { transform: rotate(-8deg) translateY(.1em); }
+[data-nora-pose="pending"] .puppet-eyes { translate: 0 -.18em; scale: 1 .74; }
+[data-nora-pose="pending"] #call-status { color: #ffd597; }
+[data-call-state="answering"] .puppet-arm.puppet-left { --arm-angle: 48deg; }
+[data-call-state="answering"] .puppet-head { transform: rotate(-4deg) translateY(-.1em); }
+:is([data-puppet-paused], .call-avatar[data-offscreen]) .nora-signal,
+:is([data-puppet-paused], .call-avatar[data-offscreen]) .nora-signal i { animation-play-state: paused; }
+@keyframes nora-work { from { opacity: .2; } to { opacity: 1; } }
+
+.nora-message { display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; margin-top: .9rem; }
+.nora-message label { font-size: .86rem; font-weight: 650; }
+.nora-message > div { display: flex; gap: .45rem; }
+.nora-message input, .nora-studio select, .nora-studio input {
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid #526970;
+  border-radius: .5rem;
+  background: #18232b;
+  color: inherit;
+  font: inherit;
+  padding-inline: .65rem;
+}
+.nora-message input { flex: 1; }
+.nora-message input::placeholder { color: var(--nora-muted); }
+.nora-message button { background: #f5c2ad; color: #35251f; border-color: #f5c2ad; font-weight: 700; }
+.nora-studio { margin-top: 1rem; border-top: 1px solid #40545c; }
+.nora-studio summary { cursor: pointer; min-height: 44px; align-content: center; font-weight: 650; }
+#nora-shape-count { margin-inline-start: .4rem; color: var(--nora-muted); font-weight: 400; font-size: .85rem; }
+.nora-studio-tools, .nora-studio-actions { display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; }
+.nora-studio-tools label { display: grid; gap: .2rem; font-size: .82rem; }
+.nora-studio-tools input[type="color"] { width: 3rem; padding: .3rem; }
+#nora-canvas { display: block; width: 100%; margin-block: .7rem; border-radius: .75rem; background: #fbf3e7; touch-action: none; }
+#nora-canvas g { cursor: grab; }
+#nora-canvas g:active { cursor: grabbing; }
+#nora-studio-status { padding-top: .45rem; color: var(--nora-muted); font-size: .86rem; }
+@media (prefers-reduced-motion: reduce) {
+  .nora-window .nora-signal, .nora-window .nora-signal i { animation: none; transition: none; }
+}

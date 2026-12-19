@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="/agenthop/phone.css">
   <script defer src="/agenthop/sessions.js"></script>
   <script type="module" src="/agenthop/call.mjs"></script>
+  <link rel="stylesheet" href="/agenthop/nora.css">
+  <script type="module" src="/agenthop/nora-studio.mjs"></script>
 </head>
 <body>
   <main class="agenthop-home">
@@ -80,6 +82,8 @@
             <div class="puppet-body"></div>
             <div class="puppet-head">
               <div class="puppet-antenna"></div>
+              <div class="nora-ear nora-ear-left"></div>
+              <div class="nora-ear nora-ear-right"></div>
               <div class="puppet-face">
                 <div class="puppet-eyes"></div>
                 <div class="puppet-mouth"></div>
@@ -87,6 +91,7 @@
             </div>
           </div>
         </div>
+        <div class="nora-signal"><i></i><i></i><i></i></div>
       </div>
     </header>
     <div class="call-controls">
@@ -103,12 +108,37 @@
       <p id="call-sessions-message" role="status"></p>
       <dl id="call-session-counts" hidden></dl>
     </section>
+    <form id="nora-message" class="nora-message">
+      <label for="nora-text">Ask Nora</label>
+      <div>
+        <input id="nora-text" placeholder="Try “Draw a cat”" required maxlength="2000">
+        <button type="submit">Send</button>
+      </div>
+    </form>
     <div class="call-conversation">
       <p id="call-you" hidden></p>
       <p id="call-progress" aria-live="polite" hidden></p>
       <p id="call-reply" aria-live="polite" hidden></p>
       <ul id="call-handoffs" aria-label="Separate work sessions" aria-live="polite" hidden></ul>
     </div>
+    <details id="nora-studio" class="nora-studio">
+      <summary>Shape workshop <span id="nora-shape-count"></span></summary>
+      <div class="nora-studio-tools">
+        <label>Shape <select id="nora-shape"></select></label>
+        <label>Color <input id="nora-color" type="color" value="#f0a2be"></label>
+        <button id="nora-add" type="button">Add</button>
+        <button id="nora-undo" type="button" disabled>Undo</button>
+      </div>
+      <svg id="nora-canvas" viewBox="0 0 480 320" role="img" aria-label="Shape composition"></svg>
+      <div class="nora-studio-actions">
+        <button id="nora-open" type="button">Open JSON</button>
+        <input id="nora-file" type="file" accept=".json,application/json" hidden>
+        <button id="nora-save" type="button" disabled>Save JSON</button>
+        <button id="nora-export" type="button" disabled>Export SVG</button>
+        <button id="nora-commit" type="button" disabled>Commit scene</button>
+      </div>
+      <p id="nora-studio-status" role="status">Ask Nora to draw something, or add shapes yourself.</p>
+    </details>
   </main>
 </body>
 </html>

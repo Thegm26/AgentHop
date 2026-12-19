@@ -1,5 +1,7 @@
 const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
+const messageForm = document.getElementById('nora-message');
+const messageInput = document.getElementById('nora-text');
 const status = document.getElementById('call-status');
 const micStatus = document.getElementById('call-mic-status');
 const mute = document.getElementById('call-mute');
@@ -69,6 +71,7 @@ function showLevel(level) {
 
 function showState(state, message) {
   panel.dataset.callState = state;
+  panel.dataset.noraPose = state === 'thinking' ? 'working' : state === 'speaking' ? 'answering' : state;
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -93,6 +96,7 @@ function finish(message = 'Call ended.') {
   if (!call) return;
   const current = call;
   call = undefined;
+  panel.removeAttribute('data-nora-handoff');
   current.abort.abort();
   if (current.sessionLookup) sessionView.hidden = true;
   stopSpeaking(current);
@@ -110,6 +114,10 @@ function finish(message = 'Call ended.') {
 
 function listen(current, message = 'Listening…') {
   if (call !== current) return;
+  if (!current.audio) {
+    showState('idle', message === 'Listening…' ? 'Ready for your message' : message);
+    return;
+  }
   showState(current.muted ? 'idle' : 'listening', current.muted && message === 'Listening…' ? 'Idle' : message);
 }
 
@@ -265,6 +273,11 @@ async function playSpeech(current, speech, buffer) {
 }
 
 async function speak(current, text) {
+  if (!current.audio) {
+    show(reply, 'Nora: ' + text);
+    showState('answering', 'Reply ready');
+    return true;
+  }
   stopSpeaking(current);
   const speech = {abort: new AbortController()};
   current.speech = speech;
@@ -313,7 +326,9 @@ async function waitForReply(current, requestId, sentText) {
     if (page.state === 'systemError' || page.read_only) throw new Error('The call chat is unavailable.');
     if (!current.pending && !current.speech) {
       if (page.flags.includes('waitingOnApproval') || page.flags.includes('waitingOnUserInput')) {
-        showState('idle', 'Nora needs input in the call chat.');
+        showState('pending', 'Nora needs input in the call chat.');
+      } else if (page.queue?.some(item => item.id === requestId || item.text === sentText)) {
+        showState('pending', 'Queued…');
       } else {
         showState('thinking', 'Working…');
       }
@@ -357,36 +372,43 @@ function captureSpeech(current) {
         if (!current.latest) listen(current);
         return;
       }
-      current.utteranceId = captureId;
-      deliverReply(current);
-      show(you, 'You: ' + text);
-      if (/^nora[.!?\s]*$/i.test(text.trim())) {
-        void speak(current, 'I’m here. Go ahead.');
-        return;
-      }
-      const sessionQuery = sessionStatusRequest(text);
-      if (sessionQuery) {
-        void showSessionOverview(current, captureId, sessionQuery);
-        return;
-      }
-      const task = separateTask(text);
-      if (task) {
-        if (current.latest) showState('thinking', 'Working…');
-        else listen(current);
-        void startSeparateWork(current, task, captureId);
-        return;
-      }
-      current.pending++;
-      current.outgoing = current.outgoing.then(async () => {
-        try {
-          if (call === current) await sendSpeech(current, text, captureId);
-        } finally {
-          current.pending--;
-          deliverReply(current);
-        }
-      });
+      submitMessage(current, text, captureId);
     } catch (error) {
       if (call === current) listen(current, error.message + ' Speak again to retry.');
+    } finally {
+      current.pending--;
+      deliverReply(current);
+    }
+  });
+}
+
+function submitMessage(current, text, captureId) {
+  current.utteranceId = captureId;
+  deliverReply(current);
+  show(you, 'You: ' + text);
+  if (/^nora[.!?\s]*$/i.test(text.trim())) {
+    void speak(current, 'I’m here. Go ahead.');
+    return;
+  }
+  const sessionQuery = sessionStatusRequest(text);
+  if (sessionQuery) {
+    void showSessionOverview(current, captureId, sessionQuery);
+    return;
+  }
+  const tasks = separateTasks(text);
+  if (tasks.length) {
+    if (current.latest) showState('thinking', 'Working…');
+    else listen(current);
+    if (tasks.length === 1) void startSeparateWork(current, tasks[0], captureId);
+    else void launchBatch(current, tasks, captureId);
+    return;
+  }
+  const drawing = {text, prompt: ''};
+  panel.dispatchEvent(new CustomEvent('nora:drawing-request', {detail: drawing}));
+  current.pending++;
+  current.outgoing = current.outgoing.then(async () => {
+    try {
+      if (call === current) await sendSpeech(current, drawing.prompt || text, captureId, Boolean(drawing.prompt));
     } finally {
       current.pending--;
       deliverReply(current);
@@ -472,12 +494,15 @@ async function showSessionOverview(current, captureId, query) {
   else show(reply, 'Nora: ' + spoken);
 }
 
-function separateTask(text) {
+function separateTasks(text) {
   const command = text.trim().replace(/^(?:(?:nora|by the way|please)[,\s]+)*/i, '');
+  const batch = command.match(/^(?:open|start|create|launch|spawn)\s+(?:new |separate )?(?:codex )?sessions\s*(?:for\s+|:\s*)(.*)$/is);
+  if (batch) return batch[1].split(/[;\n]+/).map(task => task.trim()).filter(Boolean);
   const start = /^(?:open|start|create|launch|spawn)\s+(?:up\s+)?(?:a\s+)?(?:new|another|separate)\s+(?:codex\s+)?(?:session|chat|task|one)\b\s*(?:to\s+|and\s+|for\s+|[,:]\s*)/i;
   const inSeparate = /^in\s+(?:a\s+)?(?:new|another|separate)\s+(?:codex\s+)?(?:session|chat)\b[,:]?\s+/i;
   const prefix = command.match(start) || command.match(inSeparate);
-  return prefix ? command.slice(prefix[0].length).trim() : '';
+  const task = prefix && command.slice(prefix[0].length).trim();
+  return task ? [task] : [];
 }
 
 function postVoice(current, path, text, requestId, worker = false) {
@@ -487,7 +512,18 @@ function postVoice(current, path, text, requestId, worker = false) {
   });
 }
 
-async function startSeparateWork(current, task, captureId) {
+async function launchBatch(current, tasks, captureId) {
+  let confirmed = 0;
+  for (const task of tasks) {
+    if (call !== current) return;
+    if (await startSeparateWork(current, task, captureId, true)) confirmed++;
+  }
+  if (call === current) announceHandoff(current, `Confirmed ${confirmed} of ${tasks.length} session requests.`, captureId);
+}
+
+async function startSeparateWork(current, task, captureId, batch = false) {
+  current.launches++;
+  panel.toggleAttribute('data-nora-handoff', true);
   const item = document.createElement('li');
   item.textContent = 'Starting a separate session…';
   handoffs.hidden = false;
@@ -498,7 +534,7 @@ async function startSeparateWork(current, task, captureId) {
     if (call !== current) return;
     if (!result.id) {
       item.textContent = result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.';
-      announceHandoff(current, item.textContent, captureId);
+      if (!batch) announceHandoff(current, item.textContent, captureId);
       return;
     }
     const link = document.createElement('a');
@@ -506,12 +542,19 @@ async function startSeparateWork(current, task, captureId) {
     link.target = '_blank';
     link.rel = 'noopener';
     link.textContent = task;
-    item.replaceChildren(result.turn ? 'Started · ' : 'Submitted · ', link);
-    announceHandoff(current, result.turn ? 'I started a separate Codex session.' : 'I submitted the task to a separate Codex session.', captureId);
+    const [label, confirmation] = result.turn ? ['Started', 'I started a separate Codex session.']
+      : result.queued ? ['Queued', 'The task is queued in a separate Codex session.']
+      : ['Submitted', 'I submitted the task to a separate Codex session.'];
+    item.replaceChildren(label + ' · ', link);
+    if (!batch) announceHandoff(current, confirmation, captureId);
+    return true;
   } catch (error) {
     if (call !== current) return;
     item.textContent = 'Session start could not be confirmed. ' + error.message;
-    announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId);
+    if (!batch) announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId);
+  } finally {
+    current.launches--;
+    if (call === current) panel.toggleAttribute('data-nora-handoff', Boolean(current.launches));
   }
 }
 
@@ -533,15 +576,21 @@ function deliverReply(current) {
   if (current.pending || current.voiced >= minVoiceFrames) return;
   current.readyReply = null;
   current.latest = null;
-  void speak(current, ready.answer);
+  let {answer} = ready;
+  if (ready.drawing) {
+    const result = {answer};
+    panel.dispatchEvent(new CustomEvent('nora:drawing-answer', {detail: result}));
+    answer = result.answer;
+  }
+  void speak(current, answer);
 }
 
-async function playReply(current, requestId, sentText, captureId) {
+async function playReply(current, requestId, sentText, captureId, drawing) {
   try {
     const answer = await waitForReply(current, requestId, sentText);
     if (!answer || call !== current || current.latest !== requestId) return;
     show(progress, '');
-    current.readyReply = {answer, requestId, captureId};
+    current.readyReply = {answer, requestId, captureId, drawing};
     deliverReply(current);
   } catch (error) {
     if (call === current && current.latest === requestId) {
@@ -552,9 +601,9 @@ async function playReply(current, requestId, sentText, captureId) {
   }
 }
 
-async function sendSpeech(current, text, captureId) {
+async function sendSpeech(current, text, captureId, drawing) {
   try {
-    showState('thinking', 'Sending to Nora…');
+    showState('pending', 'Sending to Nora…');
     const requestId = crypto.randomUUID();
     const sentText = current.thread ? text : opening + text;
     const result = await postVoice(current, threads + (current.thread ? '/' + current.thread + '/send' : ''),
@@ -570,8 +619,8 @@ async function sendSpeech(current, text, captureId) {
     }
     current.latest = requestId;
     show(progress, '');
-    showState('thinking', 'Working…');
-    void playReply(current, requestId, sentText, captureId);
+    showState(result.queued ? 'pending' : 'thinking', result.queued ? 'Queued…' : 'Working…');
+    void playReply(current, requestId, sentText, captureId, drawing);
   } catch (error) {
     if (call !== current) return;
     if (error.status === 404 && current.thread) {
@@ -615,16 +664,21 @@ function onFrame(current, frame) {
   else resetSpeech(current);
 }
 
+function createConversation() {
+  noraThread = restoreThread();
+  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0,
+    transcriptions: Promise.resolve(), pending: 0, launches: 0, voiced: 0};
+  call = current;
+  return current;
+}
+
 async function start() {
   const Audio = window.AudioContext || window.webkitAudioContext;
   if (!navigator.mediaDevices?.getUserMedia || !Audio) {
     status.textContent = 'This browser does not support voice calls.';
     return;
   }
-  noraThread = restoreThread();
-  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0,
-    transcriptions: Promise.resolve(), pending: 0};
-  call = current;
+  const current = call || createConversation();
   toggle.textContent = 'End call';
   toggle.setAttribute('data-active', '');
   mute.textContent = 'Mute mic';
@@ -635,7 +689,7 @@ async function start() {
   show(reply, '');
   show(progress, '');
   sessionView.hidden = true;
-  showState('idle', 'Waiting for microphone…');
+  showState('pending', 'Waiting for microphone…');
   try {
     current.audio = new Audio();
     const frameBytes = 2 * Math.round(current.audio.sampleRate / 50);
@@ -682,8 +736,16 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
     }).observe(avatar);
   }
   showThread(noraThread);
+  messageForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const text = messageInput.value.trim();
+    if (!text) return;
+    const current = call || createConversation();
+    messageInput.value = '';
+    submitMessage(current, text, ++current.captureId);
+  });
   toggle.addEventListener('click', () => {
-    if (call) finish();
+    if (call?.audio) finish();
     else void start();
   });
   mute.addEventListener('click', () => {
