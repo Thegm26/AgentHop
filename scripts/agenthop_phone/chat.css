@@ -80,6 +80,8 @@
 @keyframes send-spin { to { transform: rotate(1turn); } }
 #send-status { margin: 0 auto 0 0; color: #a9e3d5; font-size: .9rem; }
 #send-status[data-error] { color: #f3c5a6; }
+#voice-status { margin: 0 0 .45rem; color: #b7c9d0; font-size: .9rem; }
+#dictate[data-recording] { border-color: #e5aa9a; color: #ffd1c6; }
 #chat-status, #roster-status, #roster-archive-status { margin: .4rem 0 0; font-size: .9rem; }
 #chat-status:empty, #roster-status:empty, #roster-archive-status:empty { display: none; }
 #roster-archive-status { color: #b7c9d0; }

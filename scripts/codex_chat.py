@@ -22,6 +22,7 @@ from prompt_refinement import SENSITIVE, generate_title, refinement
 
 MASTERVIEW_MODEL = "gpt-6.2-sol"
 MASTERVIEW_EFFORT = "medium"
+TITLE_MESSAGE_COUNT = 6
 
 
 HOME = Path.home()
@@ -611,10 +612,8 @@ class Chat:
                 "state": "unknown", "flags": [], "queue": [],
                 "next": following, "items": decorate_history(thread_id, items)}
 
-    def schedule_title(self, server, thread_id, entries):
-        if (thread_id in self.titled or thread_id in self.title_jobs
-                or time.monotonic() < self.title_retry_at.get(thread_id, 0)):
-            return
+    @staticmethod
+    def title_messages(entries):
         messages = []
         for entry in reversed(entries):
             item = entry["item"]
@@ -622,25 +621,49 @@ class Chat:
                 messages.append({"role": "user", "text": text_input(item["content"])})
             elif item.get("type") == "agentMessage" and item.get("phase") in {None, "final_answer"}:
                 messages.append({"role": "assistant", "text": item.get("text") or ""})
-        messages = [message for message in messages if message["text"].strip()]
-        if len(messages) >= 4 and any(message["role"] == "user" for message in messages):
-            context = [{**message, "text": message["text"][:1000]} for message in messages[:5]
-                       if not SENSITIVE.search(message["text"])]
-            if context:
-                self.title_jobs[thread_id] = asyncio.create_task(self.set_automatic_title(server, thread_id, context))
+        return [message for message in messages if message["text"].strip()]
 
-    async def set_automatic_title(self, server, thread_id, messages):
+    def schedule_title(self, server, thread_id, page):
+        if (thread_id in self.titled or thread_id in self.title_jobs
+                or time.monotonic() < self.title_retry_at.get(thread_id, 0)):
+            return
+        messages = self.title_messages(page["data"])
+        cursor = page.get("nextCursor")
+        if cursor or len(messages) >= TITLE_MESSAGE_COUNT:
+            self.title_jobs[thread_id] = asyncio.create_task(
+                self.set_automatic_title(server, thread_id, messages[:TITLE_MESSAGE_COUNT], cursor))
+
+    async def set_automatic_title(self, server, thread_id, messages, cursor=None):
         try:
             if await asyncio.to_thread(automatic_title_claim, thread_id):
                 self.titled.add(thread_id)
                 return
-            title = await generate_title(messages, server.home)
+            if cursor:
+                # The displayed page is newest-first. Retrieve older pages before naming.
+                async with connect(server.path) as (client, _):
+                    while cursor:
+                        if cursor.startswith("turns:"):
+                            page = await self.turn_page(client, thread_id, cursor.removeprefix("turns:"))
+                        else:
+                            page = await client.request("thread/items/list", threadId=thread_id, cursor=cursor,
+                                                        limit=60, sortDirection="desc", deferOutput={"mcpToolCall": True})
+                        messages = (self.title_messages(page["data"]) + messages)[:TITLE_MESSAGE_COUNT]
+                        cursor = page.get("nextCursor")
+            if len(messages) < TITLE_MESSAGE_COUNT or not any(message["role"] == "user" for message in messages):
+                return
+            context = [{**message, "text": message["text"][:1000]} for message in messages
+                       if not SENSITIVE.search(message["text"])]
+            if not context:
+                return
+            title = await generate_title(context, server.home)
             if not title:
                 self.title_retry_at[thread_id] = time.monotonic() + 60
                 return
             async with connect(server.path) as (client, _):
                 thread = (await client.request("thread/read", threadId=thread_id))["thread"]
-                if not thread.get("name"):
+                if thread.get("name"):
+                    self.titled.add(thread_id)
+                else:
                     # Record the attempt before sending so a lost response cannot cause a second rename.
                     claimed = await asyncio.to_thread(automatic_title_claim, thread_id, claim=True)
                     self.titled.add(thread_id)
@@ -678,7 +701,7 @@ class Chat:
             managed = server.path == (RUNTIME / "mail-desk-codex/control.sock").resolve()
             if (not cursor and location == "live" and not managed and not (saved or {}).get("archived")
                     and not thread.get("name") and state["type"] == "idle"):
-                self.schedule_title(server, thread_id, page["data"])
+                self.schedule_title(server, thread_id, page)
             return {"id": thread_id, "title": thread.get("name") or thread.get("preview") or "Untitled conversation",
                     "cwd": thread.get("cwd"), "profile": profile_name(server.home) if location != "saved" else "",
                     "model": thread.get("model") or (saved or {}).get("model"),
@@ -787,9 +810,13 @@ class Chat:
                 try:
                     await client.request("thread/delete", threadId=thread_id)
                 except RpcError as error:
-                    if str(error) != f"cannot delete thread {thread_id}: forked history still references it":
+                    message = str(error)
+                    locked = re.fullmatch(rf"thread ({THREAD_ID.pattern}) already has an active writer", message)
+                    if locked and locked[1] == thread_id:
                         raise
-                    # The fork reads its inherited history from this thread's on-disk data.
+                    if not locked and message != f"cannot delete thread {thread_id}: forked history still references it":
+                        raise
+                    # Codex retains the data while a dependent thread still uses it.
                     await asyncio.to_thread(retain_deleted_chat, thread_id)
             self.refreshed = -60
             try:

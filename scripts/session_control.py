@@ -21,7 +21,35 @@ def tool(name, description, properties, required=()):
 
 STRING = {"type": "string"}
 TARGET = {"thread_id": STRING}
-ACTION_REQUEST = re.compile(r"(?i)^(?:please\s+)?(?:go\s+)?(?:do it|fix|implement|build|create|run|change|update|finish|continue|investigate)\b")
+ACTION_REQUEST = re.compile(
+    r"(?i)^(?:please\s+)?(?:go\s+)?(?:do it|achieve it|make it happen|fix|impleme+nt|build|create|"
+    r"run|change|update|finish|continue|investigate)\b"
+)
+RECOVERY = """AgentHop automatic follow-up. The previous reply ended before any tool activity.
+Continue only the preceding user request with its original limits and permissions.
+Start with a relevant read-only tool check, then carry out and verify the authorized work.
+Do not repeat completed actions. If blocked, explain the specific blocker. If the request
+only needs a text answer, give that answer without using tools."""
+TEXT_ITEMS = {"agentMessage", "userMessage", "reasoning", "plan"}
+UNVERIFIED_RETRY = "Codex used no tools after one automatic retry. Execution is unverified."
+LOCAL_ACCESS_CLAIM = re.compile(
+    r"(?i)^I (?:can['’]t|cannot|am unable to) access (?:or (?:modify|edit) )?"
+    r"(?:the |your )?(?:local files|workspace|(?:local |AgentHop )(?:source files|repository|repo)|source files)"
+    r"(?: (?:in|from) this (?:session|chat|environment))?[.!]?"
+    r"(?: The (?:feature|change|task) remains (?:unimplemented|incomplete)\.)?$"
+)
+
+
+def needs_recovery(message, reply):
+    if not reply or len(reply) >= 400 or not ACTION_REQUEST.match(message.strip()) or "?" in reply:
+        return False
+    if LOCAL_ACCESS_CLAIM.fullmatch(reply):
+        return True
+    return bool(ACKNOWLEDGMENT.match(reply)
+                and not re.search(r"(?i)\b(?:cannot|can['’]t|unable|blocked|need|permission|approval|"
+                                  r"(?:won['’]t|will not) (?:do|help|proceed|run|execute|implement))\b", reply))
+
+
 TOOLS = [
     tool("agenthop_list_sessions", "List open and saved Codex sessions across local profiles. Search by title, folder, ID, or profile. Set open_only to list running sessions.",
          {"query": STRING, "open_only": {"type": "boolean"}}),
@@ -36,6 +64,9 @@ CHAT_STYLE = """Use Caveman Full in AgentHop Masterview chat. Lead with the answ
 
 CHAT_STYLE += """
 For implementation requests, start work with the available tools in this turn. Locate relevant files and session records yourself. Continue through implementation and verification. Use progress messages for intentions. Finish with observed results or a specific blocker requiring user input. An offer to help or a promise to start is insufficient. Respect requests limited to discussion, review or planning."""
+
+CHAT_STYLE += """
+Before claiming local files are inaccessible, check the relevant path with an available read-only tool if authorized. Report the observed error or identify the missing tool."""
 
 INSTRUCTIONS = f"""You are Codex on the user's laptop. Use your usual local tools when asked.
 {CHAT_STYLE}
@@ -79,7 +110,37 @@ class SessionControl:
         self.starting = {}
         self.submissions = {}
         self.refining = {}
+        self.stopped = set()
+        self.retries = {}
+        self.unverified_turns = {}
         self.operations = asyncio.Lock()
+
+    async def turn_error(self, thread_id):
+        error = self.errors.get(thread_id)
+        if error != UNVERIFIED_RETRY:
+            return error
+        failed_turn = self.unverified_turns.get(thread_id)
+        if not failed_turn:
+            return error
+        try:
+            server, _, _ = await engine.chat.route(thread_id)
+            async with engine.connect(server.path) as (client, _):
+                page = await client.request("thread/turns/list", threadId=thread_id, limit=1,
+                                            sortDirection="desc", itemsView="full")
+                latest = next(iter(page["data"]), {})
+        except (engine.ChatError, engine.RpcError, *engine.IO_ERRORS):
+            return self.errors.get(thread_id)
+        # A completed successful tool turn supersedes the obsolete warning,
+        # including a retry whose tool notification was missed.
+        if (latest.get("id") and latest.get("status") == "completed"
+                and any(item.get("type") == "commandExecution" and item.get("exitCode") == 0
+                        or item.get("type") == "fileChange" and item.get("status") == "completed"
+                        for item in latest.get("items") or [])
+                and self.errors.get(thread_id) == error
+                and self.unverified_turns.get(thread_id) == failed_turn):
+            self.errors.pop(thread_id, None)
+            self.unverified_turns.pop(thread_id, None)
+        return self.errors.get(thread_id)
 
     async def create(self, cwd=None):
         directory = Path(cwd).expanduser() if cwd else engine.HOME
@@ -136,14 +197,23 @@ class SessionControl:
         result = await asyncio.shield(submission.result)
         return await self.stop_dispatched(thread_id, result)
 
-    @staticmethod
-    async def stop_dispatched(thread_id, result):
+    async def stop_dispatched(self, thread_id, result):
         if result.get("turn"):
-            await engine.chat.stop(thread_id or result["id"], result["turn"])
+            thread_id = thread_id or result["id"]
+            job = self.jobs.get(thread_id)
+            if job and job[1].done() and not job[1].exception() and job[1].result() == result:
+                self.stopped.add(thread_id)
+            retry = self.retries.get(result["turn"])
+            await engine.chat.stop(thread_id, await asyncio.shield(retry) if retry else result["turn"])
             return {"ok": True}
         return {"queued": True}
 
     async def stop(self, thread_id):
+        job = self.jobs.get(thread_id)
+        if job and job[1].done() and not job[1].exception():
+            receipt = job[1].result()
+            if receipt.get("turn"):
+                return await self.stop_dispatched(thread_id, receipt)
         entry = self.refining.get(thread_id)
         if entry:
             submission, accepted = entry
@@ -186,6 +256,7 @@ class SessionControl:
                     return self.enqueue(thread_id, message, request_id)
             else:
                 self.errors.pop(thread_id, None)
+                self.unverified_turns.pop(thread_id, None)
                 accepted = self.launch(thread_id, message, request_id, submission=submission)
         return await asyncio.shield(accepted)
 
@@ -320,14 +391,15 @@ class SessionControl:
                 if queued:
                     self.finish_queued(thread_id, request_id)
                 reply = await self.follow(client, thread_id, turn_id)
-                if reply and ACTION_REQUEST.match(prepared.strip()) and ACKNOWLEDGMENT.match(reply) and len(reply) < 400:
-                    self.errors[thread_id] = "Codex replied without calling a tool. Execution is unverified."
+                if needs_recovery(prepared, reply):
+                    await self.recover_offer(client, thread_id, turn_id, turn_options)
         except (engine.ChatError, engine.RpcError, *engine.IO_ERRORS, sqlite3.Error) as error:
             if queued or accepted.done():
                 self.errors[thread_id] = str(error)[:350] or "The Codex connection closed."
             if not accepted.done():
                 accepted.set_exception(error)
         finally:
+            self.stopped.discard(thread_id)
             self.refining.pop(thread_id, None)
             if not accepted.done():
                 accepted.set_exception(engine.ChatError("Codex did not confirm delivery. Check the conversation before sending again.", 503))
@@ -338,6 +410,35 @@ class SessionControl:
                 if queued:
                     self.finish_queued(thread_id, request_id)
                 self.advance(thread_id)
+
+    async def recover_offer(self, client, thread_id, turn_id, options):
+        # A missed notification must never cause a second execution.
+        page = await client.request("thread/turns/list", threadId=thread_id, limit=1,
+                                    sortDirection="desc", itemsView="full")
+        latest = next(iter(page["data"]), {})
+        if latest.get("id") != turn_id or latest.get("status") != "completed":
+            return
+        items = latest.get("items") or []
+        if any(item.get("type") not in TEXT_ITEMS for item in items):
+            return
+        if thread_id in self.stopped or self.pending(thread_id):
+            return
+        if not any(item.get("type") == "agentMessage" for item in items):
+            self.errors[thread_id] = "Incomplete Codex history. Execution is unverified."
+            return
+        retry = self.retries[turn_id] = self.acceptance()
+        try:
+            result = await client.request("turn/start", threadId=thread_id, clientUserMessageId=str(uuid.uuid4()),
+                                          input=[{"type": "text", "text": RECOVERY, "text_elements": []}], **options)
+            retry.set_result(result["turn"]["id"])
+            reply = await self.follow(client, thread_id, retry.result())
+            if reply is not None:
+                self.unverified_turns[thread_id] = retry.result()
+                self.errors[thread_id] = UNVERIFIED_RETRY
+        finally:
+            if not retry.done():
+                retry.set_exception(engine.ChatError("Codex did not confirm the retry. Check the conversation."))
+            self.retries.pop(turn_id, None)
 
     @staticmethod
     def finish_queued(thread_id, request_id):
@@ -358,8 +459,10 @@ class SessionControl:
                 item = params["item"]
                 if item["type"] == "agentMessage":
                     reply = item.get("text", "").strip()
-                elif item["type"] not in {"userMessage", "reasoning", "plan"}:
+                elif item["type"] not in TEXT_ITEMS:
                     used_tool = True
+            if method == "item/started" and params.get("turnId") == turn_id and params["item"]["type"] not in TEXT_ITEMS:
+                used_tool = True
             if method == "turn/completed" and params.get("turn", {}).get("id") == turn_id:
                 turn = params["turn"]
                 if turn.get("status") == "failed":
@@ -374,6 +477,7 @@ class SessionControl:
                 return
             if method != "item/tool/call" or params.get("turnId") != turn_id or "id" not in event:
                 continue
+            used_tool = True
             try:
                 value = await self.call(thread_id, params["tool"], params.get("arguments"))
                 success = True

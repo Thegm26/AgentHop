@@ -28,12 +28,11 @@
   function addPane() {
     const pane = $("session-pane").content.firstElementChild.cloneNode(true);
     pane.setAttribute("aria-label", "Codex session");
-    const slot = {id: "", pane, frame: pane.querySelector("iframe"), resume: pane.querySelector(".switch-session"),
+    const slot = {id: "", pane, frame: pane.querySelector("iframe"),
       archive: pane.querySelector(".archive-session"), remove: pane.querySelector(".delete-session"),
       draftKey: `draft-${++nextDraftKey}`,
       status: pane.querySelector(".switch-status"), busy: false, pending: null};
     slot.frame.addEventListener("agenthop-draft-submitted", () => { slot.submitted = true; });
-    slot.resume.addEventListener("click", () => resume(slot));
     slot.archive.addEventListener("click", () => archiveChat(slot));
     slot.remove.addEventListener("click", () => deleteChat(slot));
     $("session-workspace").append(pane);
@@ -157,19 +156,12 @@
 
   function setStatus(slot, message) {
     slot.status.textContent = message;
-    slot.status.hidden = !message || slot.inlineResume;
-    if (slot.inlineResume) sendResumeStatus(slot);
-  }
-
-  function sendResumeStatus(slot) {
-    slot.frame.contentWindow?.postMessage({type: "agenthop-resume-status", id: slot.id,
-      message: slot.status.textContent, busy: Boolean(slot.busy || slot.pending)}, location.origin);
+    slot.status.hidden = !message;
   }
 
   function selectChat(slot, row, {fromFrame = false} = {}) {
     if (!row || !threadId.test(row.id) || slot.id === row.id) return;
     slot.id = row.id;
-    slot.inlineResume = false;
     slot.pane.setAttribute("aria-label", sessionLabel(row));
     slot.frame.title = sessionLabel(row);
     setStatus(slot, "");
@@ -188,6 +180,9 @@
 
   function showMobilePane(pane) {
     setMobileActions(false);
+    if (mobilePane && mobilePane !== pane) {
+      mobilePane.querySelector(".session-chat-frame")?.contentWindow?.postMessage({type: "agenthop-hide-chat"}, location.origin);
+    }
     mobilePane?.classList.remove("mobile-selected-pane");
     mobilePane = pane;
     pane?.classList.add("mobile-selected-pane");
@@ -205,18 +200,17 @@
     if (mobilePane && !mobilePane.isConnected) showMobilePane(null);
     const entries = panes.map(slot => {
       const row = rows.get(slot.id);
-      const terminal = unlinkedTerminals.find(item => item.last_requested_thread === slot.id);
       return {id: slot.id || slot.draftKey, pane: slot.pane, title: row ? sessionLabel(row) : slot.frame.title,
         state: slot.id ? row?.state || "saved" : "draft",
-        account: row?.live_profiles?.join(", ") || terminal?.profile || row?.profiles?.join(", ")};
+        model: slot.id ? row?.model || "Model unavailable" : ""};
     });
     for (const terminal of unlinkedTerminals) {
       if (!terminalPanes.has(terminal.pid)) continue;
       entries.push({id: `terminal-${terminal.pid}`, pane: terminalPanes.get(terminal.pid),
         title: "Local Codex terminal",
-        state: "open", account: terminal.profile});
+        state: "open", model: "Model unavailable"});
     }
-    const signature = JSON.stringify(entries.map(({id, title, state, account}) => [id, title, state, account]));
+    const signature = JSON.stringify(entries.map(({id, title, state, model}) => [id, title, state, model]));
     if (signature === mobileListSignature) return;
     mobileListSignature = signature;
     const focused = document.activeElement?.dataset.sessionKey;
@@ -226,7 +220,7 @@
       button.type = "button";
       button.dataset.sessionKey = entry.id;
       const title = element("span", entry.title, "mobile-session-title");
-      if (entry.account) title.append(element("small", entry.account));
+      if (entry.model) title.append(element("small", entry.model));
       const status = statuses[entry.state] ?? (entry.state === "draft" ? "Draft" : "Saved");
       button.append(title, element("span", status, `mobile-session-status session-${entry.state}`));
       button.addEventListener("click", () => showMobilePane(entry.pane));
@@ -313,7 +307,7 @@
     for (const terminal of unnamedTerminals) {
       if (terminalPanes.has(terminal.pid)) continue;
       const pane = element("section", "", "session-pane terminal-pane");
-      pane.append(element("h2", "Local Codex terminal"), element("p", terminal.profile, "session-note"),
+      pane.append(element("h2", "Local Codex terminal"), element("p", "Model unavailable", "session-note"),
         element("p", "No live chat detected for this terminal.", "session-note"));
       terminalPanes.set(terminal.pid, pane);
       $("session-workspace").append(pane);
@@ -325,27 +319,23 @@
       stateLabel.hidden = !current || Boolean(current.state);
       stateLabel.textContent = unlinkedTerminals.some(terminal => terminal.last_requested_thread === slot.id)
         ? "Saved · last requested in terminal" : "Saved";
-      slot.resume.hidden = !slot.id || Boolean(current?.ephemeral);
-      slot.resume.textContent = selectedAccount ? `Resume on ${selectedAccount.id}` : "Resume";
-      slot.resume.setAttribute("aria-label", `${slot.resume.textContent}: ${current ? sessionLabel(current) : slot.frame.title}`);
-      slot.resume.disabled = slot.busy || switchingAccount || resumingAll || Boolean(slot.pending) || !slot.id;
       slot.archive.hidden = !current?.can_archive || isArchived(current);
       slot.archive.disabled = slot.busy || resumingAll || Boolean(slot.pending);
       slot.remove.hidden = !slot.id;
       slot.remove.textContent = current?.ephemeral ? "Dismiss" : "Delete chat";
-      slot.remove.disabled = slot.resume.disabled || ["running", "waiting"].includes(current?.state);
+      slot.remove.disabled = slot.busy || switchingAccount || resumingAll || Boolean(slot.pending) ||
+        !slot.id || ["running", "waiting"].includes(current?.state);
       slot.remove.title = current?.ephemeral ? "Hide this unsaved chat from the board" :
         slot.remove.disabled && current?.state ? "Delete is available after the current turn ends" : "Delete this chat from AgentHop";
-      slot.resume.title = "Resume this chat on the selected account. If it is open on another account, the resumed copy replaces it here.";
       const agents = [...rows.values()].filter(child => child.parent === slot.id && child.is_agent &&
         ["running", "waiting", "error"].includes(child.state));
       const label = slot.pane.querySelector(".pane-subagents");
       label.hidden = !agents.length;
       label.textContent = `${agents.length === 1 ? "Subagent" : "Subagents"}: ` + agents.map(child => {
         const status = child.state === "error" && child.usage_limit_exceeded
-          ? `Usage limit reached${child.live_profiles.length === 1 ? ` on ${child.live_profiles[0]}` : ""}`
+          ? "Usage limit reached"
           : statuses[child.state];
-        const details = [child.role, status].filter(Boolean).join(" · ");
+        const details = [child.role, child.model, status].filter(Boolean).join(" · ");
         return details ? `${child.title} (${details})` : child.title;
       }).join(", ");
     }
@@ -484,7 +474,10 @@
   }
 
   function openSessions() {
-    return panes.filter(slot => slot.id && !slot.resume.hidden && !isArchived(rows.get(slot.id)));
+    return panes.filter(slot => {
+      const row = rows.get(slot.id);
+      return slot.id && !row?.ephemeral && !isArchived(row);
+    });
   }
 
   async function resumeAll() {
@@ -493,13 +486,14 @@
     const revision = accountRevision;
     const sessions = openSessions().map(slot => ({slot, id: slot.id}));
     const status = $("resume-all-status");
-    const counts = {connected: 0, pending: 0, unconfirmed: 0, failed: 0};
+    const counts = {connected: 0, pending: 0, unconfirmed: 0, failed: 0, originalKept: 0};
     function showResults() {
       if (resumingAll || revision !== accountRevision) return;
       const summary = [`${counts.connected} open on ${account}`];
       if (counts.pending) summary.push(`${counts.pending} reconnecting`);
       if (counts.unconfirmed) summary.push(`${counts.unconfirmed} unconfirmed. See session details`);
       if (counts.failed) summary.push(`${counts.failed} failed. See session details`);
+      if (counts.originalKept) summary.push(`Deletion unconfirmed for ${counts.originalKept} original ${counts.originalKept === 1 ? "chat" : "chats"}. See session details`);
       status.textContent = summary.join(" · ") + ".";
     }
     resumingAll = true;
@@ -511,12 +505,17 @@
           counts.unconfirmed++;
           continue;
         }
-        const result = await resume(slot, false, account, outcome => {
+        const result = await resume(slot, account, outcome => {
           counts.pending--;
           counts[outcome]++;
           showResults();
         });
-        counts[result ?? "failed"]++;
+        if (result === "originalKept") {
+          counts.originalKept++;
+          counts.connected++;
+        } else {
+          counts[result ?? "failed"]++;
+        }
       }
     } finally {
       resumingAll = false;
@@ -525,30 +524,17 @@
     }
   }
 
-  async function resume(slot, inline = false, batchAccount, onReconnect) {
-    if (slot.busy || switchingAccount || (resumingAll && !batchAccount) || slot.pending ||
-        !slot.id || !slot.pane.isConnected) {
-      if (inline) slot.frame.contentWindow?.postMessage({type: "agenthop-resume-status", id: slot.id, busy: false,
-        message: slot.status.textContent || "Wait for the account change to finish, then try again."}, location.origin);
-      return;
-    }
-    slot.inlineResume = inline;
+  async function resume(slot, account, onReconnect) {
+    if (slot.busy || switchingAccount || slot.pending || !slot.id || !slot.pane.isConnected) return;
     slot.resuming = true;
     slot.busy = true;
-    setStatus(slot, "Checking the selected AgentHop account…");
+    setStatus(slot, `Resuming with ${account}…`);
     render();
     try {
-      let account = batchAccount;
-      if (!account) {
-        const data = await request("session-accounts");
-        displayAccounts(data);
-        account = data.accounts.find(item => item.active && item.authenticated)?.id;
-        if (!account) throw new Error("Select a signed-in Codex account in AgentHop first.");
-      }
-      setStatus(slot, `Resuming with ${account}…`);
       const session = slot.id;
       const payload = {session, account};
       let result;
+      let deletionError;
       try {
         result = await request("session-resume", payload);
       } catch (error) {
@@ -561,24 +547,37 @@
       if (result.status === "connected") {
         setStatus(slot, `Already open on ${result.account}.`);
       } else if (result.status === "forked" || result.status === "forked_started") {
+        const deleteOriginal = result.status === "forked_started" &&
+          threadId.test(result.session) && result.session !== session;
+        if (deleteOriginal) {
+          try {
+            await request(`${session}/delete`, {confirm: session}, "/agenthop/chat/api/threads/");
+          } catch (error) {
+            deletionError = error.message || "AgentHop could not confirm deletion.";
+          }
+        }
         ++overviewVersion;
         const original = rows.get(session);
         const copy = rows.get(result.session) ?? {...original, id: result.session, title: original?.title ?? slot.frame.title};
-        if (original) original.archived_in_agenthop = true;
-        activeRows = activeRows.filter(row => row.id !== session);
         const existing = panes.find(pane => pane.id === result.session);
         const wasSelected = existing && mobilePane === existing.pane;
         if (existing) removePane(existing);
         selectChat(slot, copy);
         if (wasSelected) showMobilePane(slot.pane);
-        setStatus(slot, result.status === "forked_started" ? `Resumed on ${result.account}.`
-          : `Opened on ${result.account}. Check whether Continue reached Codex.`);
+        if (deleteOriginal && !deletionError) removeDeletedChats([session]);
+        if (deletionError) {
+          setStatus(slot, `Resumed on ${result.account}. Could not confirm deletion of the original. ${deletionError}`);
+        } else {
+          setStatus(slot, result.status === "forked_started" ? `Resumed on ${result.account}.`
+            : `Opened on ${result.account}. Check whether Continue reached Codex.`);
+        }
       } else {
         slot.pending = {account: result.account, deadline: Date.now() + 30000, onReconnect};
         setStatus(slot, `Resume launched with ${result.account}. Waiting for Codex to reconnect.`);
       }
       delete slot.forkRequest;
       refresh();
+      if (deletionError) return "originalKept";
       if (result.status === "connected" || result.status === "forked_started") return "connected";
       return result.status === "forked" ? "unconfirmed" : "pending";
     } catch (error) {
@@ -586,7 +585,6 @@
     } finally {
       slot.resuming = false;
       slot.busy = false;
-      if (slot.inlineResume) sendResumeStatus(slot);
       render();
     }
   }
@@ -674,10 +672,6 @@
   addEventListener("message", event => {
     if (event.origin !== location.origin) return;
     const slot = panes.find(pane => event.source === pane.frame.contentWindow);
-    if (event.data?.type === "agenthop-resume" && slot?.id && slot.id === event.data.id) {
-      resume(slot, true);
-      return;
-    }
     if (event.data?.type !== "agenthop-session") return;
     if (!slot || slot.id === event.data.id) return;
     const row = rows.get(event.data.id);

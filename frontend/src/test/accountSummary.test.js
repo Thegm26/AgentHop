@@ -21,7 +21,7 @@ test('keeps usage and limit details inside the account switcher', async () => {
   } })
   try {
     window.eval(sessions)
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Existing chat"] .switch-session').textContent).toBe('Resume on selected'))
+    await vi.waitFor(() => expect(document.querySelector('#resume-all').disabled).toBe(false))
     const menu = document.querySelector('#account-menu')
     expect(menu.textContent).toContain('5h 61% left · Week 64% left')
     expect(menu.textContent).toContain('5h 0% left · Week 55% left · Limit reached')

@@ -193,6 +193,136 @@ def test_controller_distinguishes_offer_from_tool_activity(module, monkeypatch, 
     assert result == (None if used_tool else reply)
 
 
+def test_acknowledgment_without_execution(module):
+    from session_control import needs_recovery
+
+    assert needs_recovery("DO IT IMPLEMENT IT NOW", "Understood. I won't claim success without testing.")
+    assert needs_recovery("achieve it", "I can advance the game through actual asset and gameplay development.")
+    assert needs_recovery("implemeent it", "I can continue with a production overhaul.")
+    assert not needs_recovery("Implement this", "Understood. I won't help with this request.")
+    assert not needs_recovery("Implement this", "Sure. Which file?")
+    assert not needs_recovery("Can you explain?", "I can help explain.")
+    assert not needs_recovery("Fix it", "I cannot access the local files without permission.")
+    assert not needs_recovery("Fix it", "I can't access the private repository.")
+    assert not needs_recovery("Fix it", "I can't access the workspace. Permission denied.")
+    assert not needs_recovery("Explain this", "I cannot access the local files.")
+
+
+@pytest.mark.parametrize("status,items,cleared", [
+    ("completed", [{"type": "commandExecution", "exitCode": 0}], True),
+    ("completed", [{"type": "commandExecution", "exitCode": 1}], False),
+    ("completed", [{"type": "agentMessage", "text": "Understood."}], False),
+    ("inProgress", [{"type": "commandExecution", "exitCode": 0}], False),
+])
+def test_retry_warning_tracks_verified_execution(module, monkeypatch, status, items, cleared):
+    from session_control import SessionControl, engine, UNVERIFIED_RETRY
+
+    control = SessionControl()
+    control.errors["thread"] = UNVERIFIED_RETRY
+    control.unverified_turns["thread"] = "retry"
+
+    async def route(thread_id):
+        return SimpleNamespace(path="owner"), None, "live"
+
+    class Client:
+        async def request(self, method, **params):
+            assert method == "thread/turns/list"
+            return {"data": [{"id": "later", "status": status, "items": items}]}
+
+    @asynccontextmanager
+    async def connect(path):
+        yield Client(), None
+
+    monkeypatch.setattr(engine.chat, "route", route)
+    monkeypatch.setattr(engine, "connect", connect)
+    assert asyncio.run(control.turn_error("thread")) == (None if cleared else UNVERIFIED_RETRY)
+    assert ("thread" not in control.errors) == cleared
+
+
+@pytest.mark.parametrize("outcome", ["tool", "offer", "blocked", "missed", "newer", "queued", "stop", "access"])
+def test_controller_recovers_once_on_same_connection(module, monkeypatch, tmp_path, outcome):
+    from session_control import SessionControl, engine, RECOVERY
+
+    control = SessionControl()
+    starts = []
+    stopped = []
+    stop_tasks = []
+    reply = "I can help implement this." if outcome != "blocked" else "I need to know which file."
+    if outcome == "access":
+        reply = "I can’t access or modify the AgentHop source files in this session. The feature remains unimplemented."
+
+    async def route(thread_id, writing):
+        return SimpleNamespace(home=tmp_path, path="owner"), None, "live"
+
+    async def prepare(thread_id, request_id, message, home):
+        return message
+
+    async def read(*args):
+        return {}
+
+    async def stop(thread_id, turn_id):
+        stopped.append(turn_id)
+
+    class Client:
+        async def request(self, method, **params):
+            if method == "thread/read":
+                return {"thread": {"status": {"type": "idle"}}}
+            if method == "thread/resume":
+                return {}
+            if method == "thread/turns/list":
+                items = [{"type": "agentMessage", "text": reply}]
+                if outcome == "missed":
+                    items.append({"type": "commandExecution"})
+                if outcome == "queued":
+                    control.enqueue("thread", "stop here", "next")
+                return {"data": [{"id": "other" if outcome == "newer" else "1",
+                                  "items": items, "status": "completed"}]}
+            assert method == "turn/start"
+            starts.append(params)
+            turn = str(len(starts))
+            if turn == "2" and outcome == "stop":
+                stop_tasks.append(asyncio.create_task(control.stop("thread")))
+                await asyncio.sleep(0)
+            item = {"type": "agentMessage", "text": reply}
+            if turn == "2" and outcome in {"tool", "access"}:
+                item = {"type": "commandExecution"}
+            self.notifications.append({"method": "item/completed", "params": {
+                "threadId": "thread", "turnId": turn, "item": item}})
+            status = "interrupted" if stop_tasks else "completed"
+            self.notifications.append({"method": "turn/completed", "params": {
+                "threadId": "thread", "turn": {"id": turn, "status": status}}})
+            return {"turn": {"id": turn}}
+
+    @asynccontextmanager
+    async def connect(path):
+        assert path == "owner"
+        yield Client(), None
+
+    monkeypatch.setattr(engine, "RUNTIME", tmp_path)
+    monkeypatch.setattr(engine, "prepare_message", prepare)
+    monkeypatch.setattr(engine, "connect", connect)
+    monkeypatch.setattr(engine.chat, "route", route)
+    monkeypatch.setattr(engine.chat, "read_rpc", read)
+    monkeypatch.setattr(engine.chat, "stop", stop)
+    monkeypatch.setattr(control, "advance", lambda thread_id: None)
+
+    async def scenario():
+        accepted = control.launch("thread", "Implement this feature", "req")
+        task = control.jobs["thread"][2]
+        assert await accepted == {"id": "thread", "turn": "1"}
+        await task
+        await asyncio.gather(*stop_tasks)
+
+    asyncio.run(scenario())
+    assert len(starts) == (2 if outcome in {"tool", "offer", "stop", "access"} else 1)
+    if len(starts) == 2:
+        assert starts[1]["input"][0]["text"] == RECOVERY
+        assert starts[1]["clientUserMessageId"] != "req"
+        assert starts[1]["model"] == starts[0]["model"]
+    assert stopped == (["2"] if outcome == "stop" else [])
+    assert bool(control.errors) == (outcome == "offer")
+
+
 def test_timeout_dispatches_short_directive_without_second_wait(module, monkeypatch, tmp_path):
     calls = []
 

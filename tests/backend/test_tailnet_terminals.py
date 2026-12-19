@@ -52,6 +52,34 @@ def test_desktop_controls_use_owner_origin_and_explicit_actions(monkeypatch, das
     assert calls == [None, "hide", "restore"]
 
 
+def test_voice_recording_checks_access_format_and_size(monkeypatch, dashboard):
+    import voice_transcription
+
+    calls = []
+
+    def transcribe(audio, container):
+        calls.append((bytes(audio), container))
+        return "Dictated draft."
+
+    monkeypatch.setattr(voice_transcription, "transcribe", transcribe)
+    monkeypatch.setattr(voice_transcription, "MAX_BYTES", 8)
+    client = TestClient(dashboard.app)
+    path = "/chat/api/transcribe"
+    owner = {"Tailscale-User-Login": "owner@example.test"}
+    headers = {**owner, "Origin": "https://laptop.example.test"}
+    audio_headers = {**headers, "Content-Type": "audio/webm;codecs=opus"}
+
+    assert client.post(path, headers=owner).status_code == 403
+    assert client.post(path, headers={"Origin": headers["Origin"]}).status_code == 403
+    assert client.post(path, headers=headers).status_code == 415
+    assert client.post(path, headers=audio_headers).status_code == 400
+    assert client.post(path, headers=audio_headers, content=b"too large").status_code == 413
+    response = client.post(path, headers=audio_headers, content=b"audio")
+    assert response.status_code == 200
+    assert response.json() == {"text": "Dictated draft."}
+    assert calls == [(b"audio", "matroska")]
+
+
 def test_desktop_input_inventory_includes_disabled_floating_devices(monkeypatch, dashboard):
     import desktop_controls
 
@@ -167,7 +195,8 @@ def test_standalone_resume_uses_tailnet_owner_and_origin(monkeypatch, dashboard)
             pytest.fail("Standalone mode opened the browser terminal")
 
 
-def test_delete_requires_owner_origin_confirmation_and_idle_thread(monkeypatch, dashboard):
+@pytest.mark.parametrize("locked", [None, SHARED_THREAD, OLD_THREAD])
+def test_delete_requires_owner_origin_confirmation_and_idle_thread(tmp_path, monkeypatch, dashboard, locked):
     from contextlib import asynccontextmanager
 
     import codex_chat as engine
@@ -184,6 +213,8 @@ def test_delete_requires_owner_origin_confirmation_and_idle_thread(monkeypatch, 
         if method == "thread/read":
             return {"thread": {"status": status}}
         actions.append(method)
+        if locked:
+            raise engine.RpcError({"message": f"thread {locked} already has an active writer"})
         return {}
 
     @asynccontextmanager
@@ -192,6 +223,10 @@ def test_delete_requires_owner_origin_confirmation_and_idle_thread(monkeypatch, 
 
     monkeypatch.setattr(dashboard.chat, "route", route)
     monkeypatch.setattr(engine, "connect", connect)
+    monkeypatch.setattr(engine, "CHAT_ARCHIVE", tmp_path / "archive")
+    monkeypatch.setattr(engine, "CHAT_DELETED", tmp_path / "deleted")
+    engine.CHAT_ARCHIVE.mkdir()
+    (engine.CHAT_ARCHIVE / OLD_THREAD).touch()
     client = TestClient(dashboard.app)
     path = f"/chat/api/threads/{OLD_THREAD}/delete"
     owner = {"Tailscale-User-Login": "owner@example.test", "Origin": "https://laptop.example.test"}
@@ -202,7 +237,17 @@ def test_delete_requires_owner_origin_confirmation_and_idle_thread(monkeypatch, 
     assert client.post(path, headers=owner, json={"confirm": OLD_THREAD}).status_code == 409
     assert actions == []
     status["type"] = "idle"
-    assert client.post(path, headers=owner, json={"confirm": OLD_THREAD}).json() == {"ok": True}
+    response = client.post(path, headers=owner, json={"confirm": OLD_THREAD})
+    if locked == OLD_THREAD:
+        assert response.status_code == 409
+        assert engine.is_chat_archived(OLD_THREAD)
+    else:
+        assert response.json() == {"ok": True}
+        assert not engine.is_chat_archived(OLD_THREAD)
+    assert engine.is_chat_deleted(OLD_THREAD) == (locked == SHARED_THREAD)
+    assert not engine.is_chat_deleted(SHARED_THREAD)
+    if locked == SHARED_THREAD:
+        assert client.post(path, headers=owner, json={"confirm": OLD_THREAD}).json() == {"ok": True}
     assert actions == ["thread/delete"]
 
 
@@ -347,12 +392,15 @@ def test_board_resume_requires_terminal_unlock_and_shared_unowned_session(tmp_pa
     copied = client.post(path, headers=paired, json=copy_payload)
     assert copied.status_code == 202
     assert copied.json() == {"session": SHARED_THREAD, "account": "account-b", "status": "forked_started"}
-    assert handoff.engine.is_chat_archived(OLD_THREAD)
+    assert not handoff.engine.is_chat_archived(OLD_THREAD)
     assert not handoff.engine.is_chat_archived(SHARED_THREAD)
     assert client.post(path, headers=paired, json=copy_payload).json() == copied.json()
+    assert not handoff.engine.is_chat_archived(OLD_THREAD)
+    handoff.engine.archive_chat(OLD_THREAD)
     assert client.post(path, headers=paired, json={
         **copy_payload, "forkRequest": "01911111-1234-7123-8123-123456789adf",
     }).status_code == 409
+    (handoff.engine.CHAT_ARCHIVE / OLD_THREAD).unlink()
     assert calls == [("a.sock", "thread/read", OLD_THREAD), ("target.sock", "thread/fork", OLD_THREAD),
                      ("target.sock", "turn/start", SHARED_THREAD)]
     servers[0].home = tmp_path / "account-b"
@@ -478,7 +526,8 @@ def test_chat_submission_receipt_blocks_uncertain_retries(tmp_path, monkeypatch,
     assert engine.submission_receipt("thread", "request", action="begin") == receipt
 
 
-def test_automatic_title_appears_in_agenthop_after_four_messages(tmp_path, monkeypatch, dashboard):
+@pytest.mark.parametrize("paginated", [False, True])
+def test_automatic_title_appears_in_agenthop_after_six_messages(tmp_path, monkeypatch, dashboard, paginated):
     import asyncio
     from contextlib import asynccontextmanager
 
@@ -502,8 +551,13 @@ def test_automatic_title_appears_in_agenthop_after_four_messages(tmp_path, monke
             if method == "thread/read":
                 return {"thread": thread.copy()}
             if method == "thread/items/list":
-                return {"data": [{"item": {"id": str(index), **item}}
-                                 for index, item in reversed(list(enumerate(entries)))], "nextCursor": None}
+                data = [{"item": {"id": str(index), **item}}
+                        for index, item in reversed(list(enumerate(entries)))]
+                if paginated and len(entries) >= 8:
+                    if params.get("cursor") == "older":
+                        return {"data": data[4:], "nextCursor": None}
+                    return {"data": data[:4], "nextCursor": "older"}
+                return {"data": data, "nextCursor": None}
             if method == "thread/queue/list":
                 return {"data": []}
             assert method == "thread/name/set"
@@ -525,8 +579,8 @@ def test_automatic_title_appears_in_agenthop_after_four_messages(tmp_path, monke
     async def model(message, context, profile, instructions, field):
         title_requests.append(message)
         assert profile == server.home and field == "title"
-        assert len(context) == 4
-        assert [item["role"] for item in context] == ["user", "assistant", "user", "assistant"]
+        assert len(context) == 6
+        assert [item["role"] for item in context] == ["user", "assistant"] * 3
         assert "invoice number" in context[2]["text"]
         return "Invoice Number Search Dashboard Extra"
 
@@ -547,6 +601,13 @@ def test_automatic_title_appears_in_agenthop_after_four_messages(tmp_path, monke
         assert client.get(path, headers=owner).json()["title"] == "Help with this"
         assert not chat.title_jobs and not sent
         entries.append({"type": "agentMessage", "text": "Invoice number search is ready", "phase": "final_answer"})
+        entries.append({"type": "userMessage", "content": [{"type": "text", "text": "Add date filters too"}]})
+        client.get(path, headers=owner).raise_for_status()
+        assert not chat.title_jobs and not sent
+        entries.append({"type": "agentMessage", "text": "Date filters are ready", "phase": "final_answer"})
+        if paginated:
+            entries.append({"type": "userMessage", "content": [{"type": "text", "text": "Unrelated task"}]})
+            entries.append({"type": "agentMessage", "text": "Unrelated reply", "phase": "final_answer"})
         client.get(path, headers=owner).raise_for_status()
 
         async def finish_title():

@@ -30,6 +30,7 @@ from phone_terminal import resume, revision, terminal
 from session_control import control
 from session_overview import overview
 from session_resume import ForkAvailable, resume_selected
+from voice_transcription import recording_response
 
 
 ORIGIN = os.environ["AGENTHOP_TAILNET_ORIGIN"].rstrip("/")
@@ -161,6 +162,8 @@ async def app(scope, receive, send):
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": f"default-src 'self'; img-src 'self' data:; frame-ancestors {frame_ancestors}; base-uri 'none'",
         })
+    elif method == "POST" and path == "/chat/api/transcribe":
+        response = await recording_response(Request(scope, receive))
     elif method == "GET" and path == "/chat/api/model":
         response = await chat_response(Request(scope, receive), None, "model")
     elif match := CHAT_ROUTE.fullmatch(path):
@@ -302,7 +305,7 @@ async def chat_response(request, thread_id, action):
                 result["queue"].extend(control.pending(thread_id))
                 result["refining"] = thread_id in control.refining
                 result["archived_in_agenthop"] = await run_in_threadpool(is_chat_archived, thread_id)
-            result["turn_error"] = control.errors.get(thread_id)
+            result["turn_error"] = await control.turn_error(thread_id)
         elif request.method == "POST" and (not (thread_id or action) or action == "send"):
             data = await chat_payload(request)
             message, request_id = data.get("text"), data.get("requestId")

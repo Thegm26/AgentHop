@@ -21,7 +21,6 @@ async def continue_fork(adapter, owner, thread_id, account, home, cwd, request_i
     receipt_key = f"fork:{thread_id}:{account}"
     receipt = await asyncio.to_thread(engine.submission_receipt, receipt_key, request_id, action="begin")
     if receipt:
-        await asyncio.to_thread(engine.archive_chat, thread_id)
         return receipt
     result = None
     try:
@@ -57,7 +56,6 @@ async def continue_fork(adapter, owner, thread_id, account, home, cwd, request_i
     else:
         result["status"] = "forked_started"
         await asyncio.to_thread(engine.submission_receipt, receipt_key, request_id, action="confirmed", receipt=result)
-    await asyncio.to_thread(engine.archive_chat, thread_id)
     return result
 
 

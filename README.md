@@ -74,6 +74,24 @@ The installed `.desktop` launcher invokes `scripts/desktop.sh`. If you already
 have built frontend assets, `.venv/bin/agenthop desktop` is an alternative
 launcher.
 
+### Voice dictation in Masterview
+
+Select **Record** in a chat composer, allow microphone access, then select
+**Stop recording**. A recording can run for up to 90 seconds. Masterview adds
+the transcript to your draft so you can edit it before sending.
+
+On the host running the private Masterview service, install FFmpeg and run
+these commands from the AgentHop checkout as the service user:
+
+```bash
+.venv/bin/pip install -e '.[voice]'
+.venv/bin/python -c 'from faster_whisper.utils import download_model; download_model("base")'
+systemctl --user restart agenthop-tailnet.service
+```
+
+Recordings travel to the AgentHop host over the private HTTPS connection.
+Transcription runs on the host. AgentHop does not save the audio file.
+
 ## Onboard a Codex profile
 
 Open the dashboard from the tray and select **Add account**. Enter a profile

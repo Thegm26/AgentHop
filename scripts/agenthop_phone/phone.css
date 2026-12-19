@@ -135,7 +135,7 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
   [data-mobile-chat] #mobile-session-back, [data-mobile-chat] #mobile-chat-actions { display: inline-block; }
   [data-mobile-chat] #session-workspace { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); }
   [data-mobile-chat] #session-workspace .session-pane:not(.mobile-selected-pane) { display: none; }
-  [data-mobile-chat]:not([data-mobile-actions]) .pane-controls > :is(.archive-session, .delete-session, .switch-session) { display: none; }
+  [data-mobile-chat]:not([data-mobile-actions]) .pane-controls > :is(.archive-session, .delete-session) { display: none; }
   [data-mobile-chat]:not([data-mobile-actions]) .pane-controls:not(:has(> :is(.pane-state, .pane-subagents, .switch-status):not([hidden]))) { display: none; }
   @media (orientation: landscape) and (min-width: 32rem) and (max-height: 32rem) {
     .agenthop-home[data-mobile-chat][data-mobile-actions] {
