@@ -2,16 +2,19 @@ const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
 const status = document.getElementById('call-status');
 const mute = document.getElementById('call-mute');
+const interrupt = document.getElementById('call-interrupt');
 const chat = document.getElementById('call-chat');
 const you = document.getElementById('call-you');
 const reply = document.getElementById('call-reply');
 const threads = '/agenthop/chat/api/threads';
 const opening = 'We are on a voice call in AgentHop. Your name on this call is Nora. Reply in short, natural, plain speech. Use AgentHop session tools to coordinate work I request. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
+const pauseFrames = 45;
+const trailingFrames = 10;
 let call;
 
 function showState(state, message) {
   panel.dataset.callState = state;
-  status.textContent = message;
+  if (status.textContent !== message) status.textContent = message;
 }
 
 function show(element, text) {
@@ -30,6 +33,7 @@ function finish(message = 'Call ended.') {
   const current = call;
   call = undefined;
   current.abort.abort();
+  stopSpeaking(current);
   current.mic?.disconnect();
   current.stream?.getTracks().forEach(track => track.stop());
   current.audio?.close().catch(() => {});
@@ -40,18 +44,20 @@ function finish(message = 'Call ended.') {
   showState('idle', message);
 }
 
-function listen(current) {
+function listen(current, message = 'Listening…') {
   if (call !== current) return;
   resetSpeech(current);
   current.phase = 'listening';
-  showState(current.muted ? 'idle' : 'listening', current.muted ? 'Mic muted' : 'Listening…');
+  showState(current.muted ? 'idle' : 'listening', current.muted ? 'Mic muted' : message);
 }
 
 async function request(current, path, options = {}) {
   const response = await fetch(path, {...options, signal: current.abort.signal, cache: 'no-store'});
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.detail || 'AgentHop could not complete the request.');
-  return result;
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(result?.detail || 'AgentHop could not complete the request.'), {status: response.status});
+  }
+  return response.json();
 }
 
 function wav(frames, sampleRate) {
@@ -73,38 +79,117 @@ function wav(frames, sampleRate) {
   return new Blob([header, ...frames], {type: 'audio/wav'});
 }
 
-async function speak(current, text) {
-  show(reply, 'Nora: ' + text);
-  current.phase = 'speaking';
-  showState('thinking', 'Preparing spoken reply…');
-  try {
+function stopSpeaking(current) {
+  const speech = current.speech;
+  if (!speech) return;
+  current.speech = null;
+  speech.abort.abort();
+  if (document.activeElement === interrupt) {
+    (call === current ? mute : toggle).focus();
+  }
+  interrupt.hidden = true;
+}
+
+function speechChunks(text) {
+  const spoken = Array.from(text).slice(0, 800).join('');
+  if (spoken.length < 140 || !Intl.Segmenter || spoken.includes('`') || spoken.includes('](') || /https?:\/\//i.test(spoken)) return [spoken];
+  const chunks = [];
+  let chunk = '';
+  for (const {segment} of new Intl.Segmenter('en', {granularity: 'sentence'}).segment(spoken)) {
+    if (chunk.trim().length >= 32) {
+      chunks.push(chunk.trim());
+      chunk = '';
+    }
+    chunk += segment;
+  }
+  if (chunk.trim()) chunks.push(chunk.trim());
+  return chunks;
+}
+
+function prepareSpeech(current, speech, text) {
+  const prepared = {ready: false};
+  prepared.audio = (async () => {
     const response = await fetch('/agenthop/chat/api/speak', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text: Array.from(text).slice(0, 800).join('')}),
-      signal: current.abort.signal,
+      body: JSON.stringify({text}),
+      signal: speech.abort.signal,
       cache: 'no-store',
     });
     if (!response.ok) throw new Error('Speech generation failed.');
-    const audio = await current.audio.decodeAudioData(await response.arrayBuffer());
-    if (call !== current) return;
+    return current.audio.decodeAudioData(await response.arrayBuffer());
+  })();
+  const settle = () => { prepared.ready = true; };
+  prepared.audio.then(settle, settle);
+  return prepared;
+}
+
+function playSpeech(current, speech, audio) {
+  return new Promise(resolve => {
+    const signal = speech.abort.signal;
     const playback = current.audio.createBufferSource();
     playback.buffer = audio;
     playback.connect(current.audio.destination);
-    playback.onended = () => listen(current);
-    showState('speaking', 'Speaking…');
+    const done = () => {
+      signal.removeEventListener('abort', stop);
+      playback.disconnect();
+      resolve();
+    };
+    const stop = () => {
+      playback.onended = null;
+      playback.stop();
+      done();
+    };
+    playback.onended = done;
     playback.start();
+    signal.addEventListener('abort', stop, {once: true});
+  });
+}
+
+async function speak(current, text) {
+  const speech = {abort: new AbortController()};
+  current.speech = speech;
+  show(reply, 'Nora: ' + text);
+  current.phase = 'speaking';
+  interrupt.hidden = false;
+  const chunks = speechChunks(text);
+  let message = 'Listening…';
+  try {
+    let prepared = prepareSpeech(current, speech, chunks[0]);
+    for (let index = 0; index < chunks.length; index++) {
+      if (!prepared.ready) showState('thinking', index ? 'Preparing the next part…' : 'Preparing spoken reply…');
+      const audio = await prepared.audio;
+      if (current.speech !== speech) return;
+      showState('speaking', 'Speaking…');
+      const playing = playSpeech(current, speech, audio);
+      if (index + 1 < chunks.length) prepared = prepareSpeech(current, speech, chunks[index + 1]);
+      await playing;
+      if (current.speech !== speech) return;
+    }
   } catch {
-    if (call !== current) return;
-    listen(current);
-    status.textContent = 'Voice playback unavailable. Reply shown below.';
+    message = 'Voice playback unavailable. Reply shown below.';
   }
+  if (current.speech !== speech) return;
+  stopSpeaking(current);
+  listen(current, message);
 }
 
 async function waitForReply(current, requestId, sentText) {
   const expires = Date.now() + 300_000;
+  let failures = 0;
   while (call === current && Date.now() < expires) {
-    const page = await request(current, threads + '/' + current.thread);
+    let page;
+    try {
+      page = await request(current, threads + '/' + current.thread);
+      if (call !== current) return;
+      failures = 0;
+    } catch (error) {
+      if (call !== current) return;
+      if (!(error instanceof TypeError || error.status === 408 || error.status === 429 || error.status >= 500) || ++failures > 3) throw error;
+      showState('thinking', 'Reconnecting to the call…');
+      await new Promise(resolve => setTimeout(resolve, 750 * failures));
+      continue;
+    }
     if (page.turn_error) throw new Error(page.turn_error);
     if (page.state === 'systemError' || page.read_only) throw new Error('The call chat is unavailable.');
     if (page.flags.includes('waitingOnApproval') || page.flags.includes('waitingOnUserInput')) {
@@ -128,10 +213,17 @@ async function waitForReply(current, requestId, sentText) {
 async function sendSpeech(current) {
   current.phase = 'transcribing';
   showState('thinking', 'Transcribing…');
-  const body = wav(current.frames, current.audio.sampleRate);
+  const end = current.frames.length - Math.max(0, current.quiet - trailingFrames);
+  const body = wav(current.frames.slice(0, end), current.audio.sampleRate);
   resetSpeech(current);
+  let text;
   try {
-    const {text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body});
+    ({text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body}));
+  } catch (error) {
+    if (call === current) listen(current, error.message + ' Speak again to retry.');
+    return;
+  }
+  try {
     if (call !== current) return;
     if (!text) {
       listen(current);
@@ -173,7 +265,7 @@ function onFrame(current, frame) {
   } else if (current.frames.length > 10) {
     current.frames.shift();
   }
-  if (current.quiet < 32 && current.frames.length < 1000) return;
+  if (current.quiet < pauseFrames && current.frames.length < current.maxFrames) return;
   if (current.voiced >= 8) void sendSpeech(current);
   else resetSpeech(current);
 }
@@ -199,6 +291,8 @@ async function start() {
   showState('idle', 'Waiting for microphone…');
   try {
     current.audio = new Audio();
+    const frameBytes = 2 * Math.round(current.audio.sampleRate / 50);
+    current.maxFrames = Math.min(1000, Math.floor((4 * 1024 * 1024 - 44) / frameBytes));
     await current.audio.resume();
     if (call !== current) return;
     const stream = await navigator.mediaDevices.getUserMedia({audio: {
@@ -234,6 +328,11 @@ mute.addEventListener('click', () => {
   call.stream.getAudioTracks().forEach(track => { track.enabled = !call.muted; });
   mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
   if (call.phase === 'listening') listen(call);
+});
+interrupt.addEventListener('click', () => {
+  if (!call?.speech) return;
+  stopSpeaking(call);
+  listen(call);
 });
 window.addEventListener('pagehide', () => finish());
 toggle.hidden = false;

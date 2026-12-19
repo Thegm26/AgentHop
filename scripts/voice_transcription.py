@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import subprocess
 import wave
 from functools import lru_cache
@@ -28,6 +29,29 @@ def model():
     return WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True)
 
 
+@lru_cache(maxsize=1)
+def parakeet_model(directory):
+    from sherpa_onnx import OfflineRecognizer
+
+    files = {
+        "encoder": directory / "encoder.int8.onnx",
+        "decoder": directory / "decoder.int8.onnx",
+        "joiner": directory / "joiner.int8.onnx",
+        "tokens": directory / "tokens.txt",
+    }
+    for path in files.values():
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing Parakeet model file: {path}")
+    return OfflineRecognizer.from_transducer(
+        **{name: str(path) for name, path in files.items()},
+        model_type="nemo_transducer",
+        num_threads=4,
+        sample_rate=16000,
+        feature_dim=80,
+        provider="cpu",
+    )
+
+
 def transcribe(audio, container):
     import numpy as np
 
@@ -40,6 +64,18 @@ def transcribe(audio, container):
     if not pcm:
         return ""
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+    directory = os.environ.get("AGENTHOP_ASR_MODEL_DIR")
+    if directory:
+        from faster_whisper.vad import get_speech_timestamps
+
+        if not get_speech_timestamps(samples):
+            return ""
+        recognizer = parakeet_model(Path(directory))
+        stream = recognizer.create_stream()
+        stream.accept_waveform(16000, samples)
+        recognizer.decode_stream(stream)
+        return stream.result.text.strip()
+
     segments, _ = model().transcribe(
         samples,
         language=os.environ.get("AGENTHOP_VOICE_LANGUAGE") or None,
@@ -62,7 +98,35 @@ def speech_model(directory):
     return Kokoro.from_session(session, str(directory / "voices-v1.0.bin"))
 
 
+def speech_text(text):
+    """Keep written reply details in the call chat and speak the prose."""
+    text = re.sub(
+        r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)",
+        "The code is in the call chat.",
+        text,
+    )
+    text = re.sub(r"\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)", r"\1", text)
+    text = re.sub(r"<https?://[^\s<>]+>", "the link in the call chat", text)
+    text = re.sub(r"https?://[^\s<>]*[^\s<>.!?,;:)]", "the link in the call chat", text)
+    text = re.sub(
+        r"`+([^`\n]+)`+|\*\*([^*\n]+)\*\*|__([^_\n]+)__",
+        lambda match: match[1] or match[2] or match[3],
+        text,
+    )
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        item = re.match(r"^(?:#{1,6}|[-+*]|>)[ \t]+(.+)$", line)
+        if item:
+            line = item[1]
+            if line[-1] not in ".!?:;":
+                line += "."
+        lines.append(line)
+    return "\n".join(lines).strip() or "The reply is in the call chat."
+
+
 def synthesize(text):
+    text = speech_text(text)
     model_directory = os.environ.get("AGENTHOP_TTS_MODEL_DIR")
     if model_directory:
         import numpy as np

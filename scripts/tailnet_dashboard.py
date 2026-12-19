@@ -30,6 +30,7 @@ from phone_terminal import resume, revision, terminal
 from session_control import control
 from session_overview import overview
 from session_resume import ForkAvailable, resume_selected
+from system_resources import system_resources
 from voice_transcription import recording_response, synthesize
 
 
@@ -244,6 +245,11 @@ async def app(scope, receive, send):
                 response = JSONResponse({"detail": str(error)}, status_code=error.status)
             except (OSError, sqlite3.Error):
                 response = JSONResponse({"detail": "Could not verify the saved Codex session."}, status_code=503)
+    elif method == "GET" and path == "/api/system-resources":
+        try:
+            response = JSONResponse(await run_in_threadpool(system_resources), headers={"Cache-Control": "no-store"})
+        except (OSError, ValueError):
+            response = JSONResponse({"detail": "Laptop resources unavailable."}, status_code=503)
     elif STANDALONE and path != "/api/health":
         response = JSONResponse({"detail": "This action is available on the laptop."}, status_code=404)
     elif path != "/api/health" and not await run_in_threadpool(paired_login, headers):

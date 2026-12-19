@@ -29,6 +29,7 @@
             <p id="call-status" role="status"></p>
           </div>
           <button id="call-mute" type="button" disabled>Mute mic</button>
+          <button id="call-interrupt" type="button" hidden>Interrupt Nora</button>
           <a id="call-chat" target="_blank" rel="noopener" hidden>Open call chat</a>
         </div>
         <p id="call-you" hidden></p>
@@ -49,6 +50,17 @@
       <p id="usage-status" class="session-note" role="status"></p>
       <button id="resume-all" type="button" disabled>Resume all</button>
       <p id="resume-all-status" class="session-note" role="status"></p>
+      <section id="system-resources" aria-labelledby="resources-heading">
+        <h2 id="resources-heading">Laptop resources</h2>
+        <p id="resources-status" class="session-note">Checking…</p>
+        <dl id="resources-metrics"></dl>
+        <div id="resources-consumers" hidden>
+          <h3>Top CPU</h3>
+          <dl id="resources-cpu"></dl>
+          <h3>Top RAM</h3>
+          <dl id="resources-ram"></dl>
+        </div>
+      </section>
       <details id="board-archive">
         <summary>Archived</summary>
         <ul id="board-archived-chats"></ul>

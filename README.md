@@ -92,6 +92,12 @@ systemctl --user restart agenthop-tailnet.service
 Recordings travel to the AgentHop host over the private HTTPS connection.
 Transcription runs on the host. AgentHop does not save the audio file.
 
+For English calls, you can use Parakeet TDT v2 for local transcription.
+Install `.[parakeet]`, extract the int8 model, and set
+`AGENTHOP_ASR_MODEL_DIR` to the directory containing the encoder, decoder,
+joiner, and `tokens.txt` before restarting the transcription service.
+[Parakeet int8 model files](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8)
+
 For Nora's neural reply voice, install `.[natural-voice]` in the same
 environment. Download `kokoro-v1.0.int8.onnx` and `voices-v1.0.bin` into one
 directory, set `AGENTHOP_TTS_MODEL_DIR` to that directory for the service

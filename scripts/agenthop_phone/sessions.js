@@ -354,6 +354,42 @@
     return data;
   }
 
+  function resourceRows(id, rows, unit, highlight = false) {
+    $(id).replaceChildren(...rows.map(([name, value]) => {
+      const row = document.createElement("div");
+      const label = document.createElement("dt");
+      const amount = document.createElement("dd");
+      label.textContent = name;
+      label.title = name;
+      amount.textContent = value == null ? "—" : `${value}${unit}`;
+      if (highlight && value >= 85) amount.dataset.high = "";
+      row.append(label, amount);
+      return row;
+    }));
+  }
+
+  async function refreshResources() {
+    try {
+      const data = await request("system-resources");
+      resourceRows("resources-metrics", Object.entries(data.metrics), "%", true);
+      resourceRows("resources-cpu", data.cpu.map(row => [row.name, row.value]), "%");
+      resourceRows("resources-ram", data.ram.map(row => [row.name, row.value]), " MB");
+      $("resources-consumers").hidden = false;
+      $("resources-status").textContent = "";
+    } catch {
+      for (const id of ["resources-metrics", "resources-cpu", "resources-ram"]) $(id).replaceChildren();
+      $("resources-consumers").hidden = true;
+      $("resources-status").textContent = "Unavailable";
+    } finally {
+      setTimeout(() => { if (document.hidden) waitForResourceVisibility(); else refreshResources(); }, 5000);
+    }
+  }
+
+  function waitForResourceVisibility() {
+    if (!document.hidden) refreshResources();
+    else setTimeout(waitForResourceVisibility, 5000);
+  }
+
   function removePane(slot) {
     const pending = slot.pending;
     slot.pending = null;
@@ -722,6 +758,7 @@
   refresh();
   refreshUsage();
   updateDesktop();
+  refreshResources();
   setInterval(() => { if (!document.hidden) refresh(); }, 10000);
   setInterval(() => { if (!document.hidden) refreshUsage(); }, 30000);
   setInterval(() => { if (!document.hidden) updateDesktop(); }, 10000);

@@ -105,6 +105,7 @@ def test_voice_transcription_language(monkeypatch, dashboard, language):
     pytest.importorskip("numpy")
     import voice_transcription
 
+    monkeypatch.delenv("AGENTHOP_ASR_MODEL_DIR", raising=False)
     if language is None:
         monkeypatch.delenv("AGENTHOP_VOICE_LANGUAGE", raising=False)
     else:
