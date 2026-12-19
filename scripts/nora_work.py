@@ -9,8 +9,23 @@ import codex_chat as engine
 
 
 WORKER_CONTEXT = (
-    "Nora will read a short update aloud. Start your final answer with one plain sentence "
-    "saying what you achieved or what blocked you. Put links and technical details later."
+    "Nora will read the first sentence of your final answer aloud. Start with one short, natural "
+    "sentence saying what you verified, changed, or found. Name the result and qualify its scope "
+    "if it matters. If a blocker affected the outcome, say what was blocked. Leave logs, links, "
+    "commit details, and process notes for later in your final answer."
+)
+UNVERIFIED_RESULT = "I couldn’t verify the result."
+NON_RESULT = re.compile(
+    r"^(?:(?:all )?done|completed|finished|success(?:fully)?|(?:the )?(?:task|work) "
+    r"(?:is |was )?(?:done|completed?|finished|successful)|codex finished|the session has the details|"
+    r"i(?: have|['’]ve)? (?:finished|completed)(?: (?:the|this) (?:task|work|request))?|"
+    r"i (?:looked into it|ran the (?:checks|tests)|(?:checked|reviewed) the (?:logs|session)))[.!]*$",
+    re.I,
+)
+DETAIL_LINE = re.compile(
+    r"^(?:\[(?:info|warn(?:ing)?|error|debug)\]|(?:logs?|command|output|commit|pull request|"
+    r"links?|details|steps taken|process)\s*:|(?:committed|pushed) (?:as|to)\b)",
+    re.I,
 )
 TERMINAL = {"completed", "failed", "interrupted"}
 NEEDS_INPUT = {"waitingOnApproval": "Codex needs approval to continue.",
@@ -37,7 +52,7 @@ def database():
         yield db
 
 
-def plain_line(text, limit):
+def prose_lines(text):
     text = re.sub(r"```.*?(?:```|$)", "", text[:12000], flags=re.S)
     text = re.sub(r"!?\[([^\]]+)\]\([^\n]*?\)", r"\1", text)
     text = re.sub(r"(?:[a-z][a-z0-9+.-]*://|www\.)\S+|\[[^\]]+\]:\s*\S+", "", text, flags=re.I)
@@ -49,11 +64,27 @@ def plain_line(text, limit):
             continue
         line = re.sub(r"^\s*(?:[-*>]+|\d+\.)\s*", "", line)
         line = " ".join(line.translate(str.maketrans("", "", "`*_<>")).split())
-        if not any(char.isalpha() for char in line):
-            continue
+        if any(char.isalpha() for char in line):
+            yield line
+
+
+def plain_line(text, limit):
+    for line in prose_lines(text):
         sentence = re.split(r"(?<=[.!?])\s+", line, maxsplit=1)[0].strip(" -:;")
         return sentence if len(sentence) <= limit else ""
     return ""
+
+
+def result_summary(final):
+    for line in prose_lines(final):
+        if DETAIL_LINE.match(line):
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+", line):
+            sentence = sentence.strip(" -:;")
+            if sentence and not NON_RESULT.fullmatch(sentence) and not DETAIL_LINE.match(sentence):
+                # Preserve the worker's claim and qualifiers without truncating mid-sentence.
+                return sentence if len(sentence) <= 220 else UNVERIFIED_RESULT
+    return UNVERIFIED_RESULT
 
 
 def register(scope, request, thread, task):
@@ -79,9 +110,9 @@ def observe(scope, request, turn_id, status, final=""):
                 return
             db.execute("DELETE FROM report WHERE scope=? AND request=? AND delivered=0", (scope, request))
             text = {
-                "completed": plain_line(final, 165) or "Codex finished. The session has the details.",
-                "failed": "Codex ran into an error. The session has the details.",
-                "interrupted": "The Codex task was stopped.",
+                "completed": result_summary(final),
+                "failed": "The task failed before I could verify a result.",
+                "interrupted": "The task stopped before I could verify a result.",
             }[status]
         else:
             updated = db.execute("UPDATE work SET turn=? WHERE scope=? AND request=? AND settled IS NULL",
@@ -143,7 +174,8 @@ def unread(scope):
         rows = db.execute("""SELECT report.id, work.thread, work.label, report.text, report.status
             FROM report JOIN work USING (scope, request) WHERE report.scope=? AND delivered=0
             ORDER BY report.id LIMIT 30""", (scope,)).fetchall()
-    return [{"id": id_, "thread": thread, "label": label, "text": text, "status": status}
+    return [{"id": id_, "thread": thread, "label": label, "status": status,
+             "text": result_summary(text) if status == "completed" else text}
             for id_, thread, label, text, status in rows]
 
 

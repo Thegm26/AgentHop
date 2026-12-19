@@ -583,20 +583,19 @@ async function deliverWorkReport(current, speech) {
     restoreReports();
     const headers = {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope};
     for (const report of current.workReports) {
-      const {id, label, status, text} = report;
+      const {id, text} = report;
       const isNew = id > lastReport;
       if (isNew) {
         writeWorkReport(report);
-        const spoken = status === 'completed' ? 'Codex update. ' + text : `${label}. ${text}`;
         if (speech) {
           try {
-            const audio = await prepareSpeech(current, speech, spoken).audio;
+            const audio = await prepareSpeech(current, speech, text).audio;
             if (current.speech === speech) await playSpeech(current, speech, audio);
           } catch {
             // The linked result is already visible if playback fails.
           }
         } else {
-          await speak(current, spoken, {workUpdate: true});
+          await speak(current, text, {workUpdate: true});
         }
         // A closed call leaves the report pending for the next call.
         if (call !== current) return;

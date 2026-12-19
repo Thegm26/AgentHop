@@ -189,6 +189,22 @@ def test_terminal_reports_replace_stale_approval_and_keep_event_order(nora):
     assert nora.plain_line("## Result\nI fixed it. [Details](https://example.test)", 165) == "I fixed it."
 
 
+@pytest.mark.parametrize(("final", "summary"), [
+    ("Done. I removed the text box locally. [Details](https://example.test/guide)",
+     "I removed the text box locally."),
+    ("## Result\nCommit: f3f08b7\n[INFO] Build started.\nI reproduced the playback issue locally.",
+     "I reproduced the playback issue locally."),
+    ("I ran the tests. The build passed locally.", "The build passed locally."),
+    ("I couldn’t verify playback because the browser blocked audio. More details in the session.",
+     "I couldn’t verify playback because the browser blocked audio."),
+    ("Done.\nCommit: f3f08b7\n```text\nRaw log\n```", "I couldn’t verify the result."),
+])
+def test_completion_reports_lead_with_the_verified_result(nora, final, summary):
+    nora.register(SCOPE, REQUEST, "worker", "Fix the issue")
+    nora.observe(SCOPE, REQUEST, "turn", "completed", final)
+    assert nora.unread(SCOPE)[0]["text"] == summary
+
+
 def test_report_endpoint_requires_owner_scope_and_origin(nora, monkeypatch):
     monkeypatch.setenv("AGENTHOP_TAILNET_ORIGIN", "https://laptop.example.test")
     monkeypatch.setenv("AGENTHOP_TAILNET_OWNER", "owner@example.test")

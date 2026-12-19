@@ -162,7 +162,7 @@ test.each([
     expect(byId('call-handoffs').firstElementChild.textContent).toBe('Check the build · The build passed.')
     expect(byId('call-handoffs').querySelector('a').getAttribute('href')).toBe('/agenthop/?session=worker-id')
     expect(acknowledged).toBe(false)
-    expect(spoken[1]).toBe('Codex update. The build passed.')
+    expect(spoken[1]).toBe('The build passed.')
     byId('call-interrupt').click()
     expect(playback.stop).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(acknowledged).toBe(true))
@@ -210,9 +210,9 @@ test('a pending worker result pauses Nora at a sentence boundary and the reply r
   const { window } = noraPage()
   const first = 'The first sentence of the current answer is ready to play.'
   const second = 'The second sentence of the current answer should wait until Nora has finished speaking the result of the separate worker session.'
-  const update = 'Codex update. The worker checked the build.'
+  const update = 'I reproduced the playback issue locally.'
   const report = { id: 3, thread: 'worker-id', label: 'Check the build',
-    text: 'The worker checked the build.', status: 'completed' }
+    text: update, status: 'completed' }
   let sent
   const fetch = vi.fn(async (path, options) => {
     if (path === transcribe) return response({ text: 'What did you find?' })
@@ -248,6 +248,7 @@ test('a pending worker result pauses Nora at a sentence boundary and the reply r
     expect(byId('call-handoffs').textContent).toBe('')
     playback.onended()
     await vi.waitFor(() => expect(played).toEqual([first, update]))
+    expect(byId('call-handoffs').textContent).toContain(update)
     playback.onended()
     await vi.waitFor(() => expect(played).toEqual([first, update, second]))
     playback.onended()
