@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import os
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -105,6 +106,11 @@ def test_delete_parent_preserves_real_forks_and_their_history(tmp_path, monkeypa
     try:
         wait_for_server()
         parent, fork, nested = asyncio.run(create_forks())
+        profile = engine.PROFILES / "account-other"
+        profile.mkdir(parents=True)
+        with sqlite3.connect(profile / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT, title TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?)", (parent, "Stale profile copy"))
         client = TestClient(dashboard.app)
         headers = {"Tailscale-User-Login": owner, "Origin": origin}
         base = "/chat/api/threads"
@@ -138,7 +144,7 @@ def test_delete_parent_preserves_real_forks_and_their_history(tmp_path, monkeypa
 
         verify_history()
         assert client.post(f"{base}/{parent}/delete", headers=headers, json={"confirm": parent}).json() == {"ok": True}
-        assert engine.is_chat_deleted(parent) == (history_mode == "paginated")
+        assert engine.is_chat_deleted(parent)
         verify_forks()
         stop_server(proc)
         socket.unlink(missing_ok=True)

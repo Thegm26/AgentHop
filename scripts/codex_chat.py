@@ -16,7 +16,7 @@ from pathlib import Path
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import WebSocketException
 
-from agenthop.session_index import indexed_threads, session_homes
+from agenthop.session_index import CHAT_DELETED, THREAD_ID, indexed_threads, session_homes
 from live_terminals import live_terminals
 from prompt_refinement import SENSITIVE, generate_title, refinement
 
@@ -31,8 +31,6 @@ PROFILES = HOME / ".codex-profiles"
 DAEMONS = Path(f"/tmp/codex-daemon-{os.getuid()}")
 RUNTIME = Path(f"/run/user/{os.getuid()}")
 CHAT_ARCHIVE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agenthop/chat-archive"
-CHAT_DELETED = CHAT_ARCHIVE.with_name("chat-deleted")
-THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 IO_ERRORS = (OSError, EOFError, TimeoutError, WebSocketException, ValueError, KeyError)
 LOGGER = logging.getLogger(__name__)
@@ -271,9 +269,13 @@ def is_chat_deleted(thread_id):
     return (CHAT_DELETED / thread_id).is_file()
 
 
-def retain_deleted_chat(thread_id):
+def record_chat_deletion(thread_id, *, purged):
     CHAT_DELETED.mkdir(mode=0o700, parents=True, exist_ok=True)
-    (CHAT_DELETED / thread_id).touch(mode=0o600, exist_ok=True)
+    with open(
+        CHAT_DELETED / thread_id, "w", opener=lambda path, flags: os.open(path, flags, 0o600)
+    ) as marker:
+        if purged:
+            marker.write("purged\n")
 
 
 def archive_chat(thread_id):
@@ -807,6 +809,7 @@ class Chat:
                     raise ChatError("Spawned sessions cannot be deleted from AgentHop.")
                 if thread["status"]["type"] == "active":
                     raise ChatError("Wait for this turn to finish or stop it before deleting the chat.")
+                purged = True
                 try:
                     await client.request("thread/delete", threadId=thread_id)
                 except RpcError as error:
@@ -817,7 +820,8 @@ class Chat:
                     if not locked and message != f"cannot delete thread {thread_id}: forked history still references it":
                         raise
                     # Codex retains the data while a dependent thread still uses it.
-                    await asyncio.to_thread(retain_deleted_chat, thread_id)
+                    purged = False
+                await asyncio.to_thread(record_chat_deletion, thread_id, purged=purged)
             self.refreshed = -60
             try:
                 await asyncio.to_thread((CHAT_ARCHIVE / thread_id).unlink, missing_ok=True)

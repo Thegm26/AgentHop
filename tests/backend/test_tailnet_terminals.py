@@ -244,9 +244,9 @@ def test_delete_requires_owner_origin_confirmation_and_idle_thread(tmp_path, mon
     else:
         assert response.json() == {"ok": True}
         assert not engine.is_chat_archived(OLD_THREAD)
-    assert engine.is_chat_deleted(OLD_THREAD) == (locked == SHARED_THREAD)
+    assert engine.is_chat_deleted(OLD_THREAD) == (locked != OLD_THREAD)
     assert not engine.is_chat_deleted(SHARED_THREAD)
-    if locked == SHARED_THREAD:
+    if locked != OLD_THREAD:
         assert client.post(path, headers=owner, json={"confirm": OLD_THREAD}).json() == {"ok": True}
     assert actions == ["thread/delete"]
 

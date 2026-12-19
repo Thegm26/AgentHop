@@ -321,6 +321,33 @@ def test_first_profile_database_seeds_missing_shared_database(
     assert (adapter.default_home / "state_5.sqlite").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("seed", [False, True])
+def test_profile_switch_does_not_restore_deleted_sessions(adapter, monkeypatch, tmp_path, seed):
+    from agenthop.providers import codex
+
+    deleted = "01911111-1234-7123-8123-123456789abc"
+    markers = tmp_path / "chat-deleted"
+    markers.mkdir()
+    (markers / deleted).write_text("purged\n")
+    monkeypatch.setattr(codex, "CHAT_DELETED", markers)
+    home = add_profile(adapter, "account-01")
+    create_threads_database(home / "state_5.sqlite", [
+        (deleted, "Deleted", 20, str(home / "sessions/deleted.jsonl")),
+        ("kept", "Kept", 10, str(home / "sessions/kept.jsonl")),
+    ])
+    database = adapter.default_home / "state_5.sqlite"
+    if not seed:
+        create_threads_database(database, [])
+
+    adapter.activate("account-01")
+    assert [session.id for session in adapter.sessions()] == ["kept"]
+    with pytest.raises(ValueError, match="session was deleted"):
+        adapter.command("account-01", "resume", deleted)
+    adapter.command("account-01", "new")
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT id FROM threads").fetchall() == [("kept",)]
+
+
 def test_duplicate_account_is_not_usable(adapter: CodexAdapter) -> None:
     home = add_profile(adapter, "account-01")
     (home / ".duplicate-of").write_text("default\n")

@@ -25,7 +25,7 @@ from agenthop.providers.base import (
     ProviderAdapter,
     UnknownAccountError,
 )
-from agenthop.session_index import indexed_threads
+from agenthop.session_index import CHAT_DELETED, deleted_chat_ids, indexed_threads, purged_chat_ids
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
@@ -719,7 +719,9 @@ class CodexAdapter(ProviderAdapter):
                     return
                 quoted = ", ".join(self._quote_identifier(column) for column in columns)
                 placeholders = ", ".join("?" for _ in columns)
+                id_index = columns.index("id")
                 rollout_index = columns.index("rollout_path")
+                purged = purged_chat_ids(CHAT_DELETED)
                 updates = ", ".join(
                     f"{self._quote_identifier(column)} = excluded.{self._quote_identifier(column)}"
                     for column in columns
@@ -733,6 +735,8 @@ class CodexAdapter(ProviderAdapter):
                 if "updated_at" in columns and updates:
                     conflict += ' WHERE excluded."updated_at" > threads."updated_at"'
                 for original in source.execute(f"SELECT {quoted} FROM threads"):
+                    if original[id_index] in purged:
+                        continue
                     row = list(original)
                     try:
                         original_path = Path(row[rollout_index])
@@ -777,6 +781,8 @@ class CodexAdapter(ProviderAdapter):
                     row[1] for row in destination.execute("PRAGMA table_info(threads)")
                 }
                 if {"id", "rollout_path"}.issubset(columns):
+                    destination.executemany("DELETE FROM threads WHERE id = ?",
+                                            [(thread_id,) for thread_id in purged_chat_ids(CHAT_DELETED)])
                     rows = destination.execute(
                         "SELECT id, rollout_path FROM threads"
                     ).fetchall()
@@ -854,13 +860,14 @@ class CodexAdapter(ProviderAdapter):
     def sessions(self) -> list[SessionModel]:
         try:
             sessions = {}
+            deleted = deleted_chat_ids(CHAT_DELETED)
             for _, row in indexed_threads(self.default_home, self.profile_root):
                 thread_id = row["id"]
                 if not isinstance(thread_id, str) or not SESSION_RE.fullmatch(
                     thread_id
                 ):
                     continue
-                if thread_id in sessions:
+                if thread_id in deleted or thread_id in sessions:
                     continue
                 title_value = row["name"] or row["title"] or row["preview"]
                 updated_at = row["updated_at"]
@@ -881,6 +888,8 @@ class CodexAdapter(ProviderAdapter):
             raise ValueError("sessionId is only valid in resume mode")
         if session_id is not None and not SESSION_RE.fullmatch(session_id):
             raise ValueError("invalid sessionId")
+        if session_id is not None and session_id in deleted_chat_ids(CHAT_DELETED):
+            raise ValueError("session was deleted")
         self.prepare_shared_state()
         executable = self.binary or "codex"
         parts = [

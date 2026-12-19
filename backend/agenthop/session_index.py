@@ -1,13 +1,35 @@
 """Read Codex thread indexes without migrating account state."""
 
 import logging
+import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CHAT_DELETED = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agenthop/chat-deleted"
 log = logging.getLogger(__name__)
+
+
+def deleted_chat_ids(directory: Path):
+    try:
+        return {entry.name for entry in directory.iterdir() if THREAD_ID.fullmatch(entry.name) and entry.is_file()}
+    except FileNotFoundError:
+        return set()
+
+
+def purged_chat_ids(directory: Path):
+    # Empty markers hide chats whose history Codex still needs for forks.
+    purged = set()
+    for thread_id in deleted_chat_ids(directory):
+        try:
+            if (directory / thread_id).stat().st_size:
+                purged.add(thread_id)
+        except FileNotFoundError:
+            continue
+    return purged
 
 
 def session_homes(shared: Path, profiles: Path):
