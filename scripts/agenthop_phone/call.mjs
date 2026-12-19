@@ -327,12 +327,8 @@ async function waitForReply(current, requestId, sentText) {
       const last = items.findLast(item => item.kind === 'agentMessage');
       const final = items.findLast(item => item.kind === 'agentMessage' && item.phase === 'final_answer');
       if (final?.text) return final.text;
-      if (page.state !== 'active' && !page.refining) {
-        if (last?.text && !last.phase) return last.text;
-        if (page.state === 'idle' || page.state === 'notLoaded') {
-          throw new Error('Nora finished without a reply. Speak again to continue.');
-        }
-      }
+      if (page.state !== 'active' && !page.refining && last?.text && !last.phase) return last.text;
+      // Thread status and history are read separately. An idle snapshot can precede the final item.
       if (!current.pending) {
         const activity = items.findLast(item => item.status === 'inProgress');
         const detail = {commandExecution: 'Running a command…', fileChange: 'Editing files…'}[activity?.kind];
@@ -361,6 +357,8 @@ function captureSpeech(current) {
         if (!current.latest) listen(current);
         return;
       }
+      current.utteranceId = captureId;
+      deliverReply(current);
       show(you, 'You: ' + text);
       if (/^nora[.!?\s]*$/i.test(text.trim())) {
         void speak(current, 'I’m here. Go ahead.');
@@ -384,12 +382,14 @@ function captureSpeech(current) {
           if (call === current) await sendSpeech(current, text, captureId);
         } finally {
           current.pending--;
+          deliverReply(current);
         }
       });
     } catch (error) {
       if (call === current) listen(current, error.message + ' Speak again to retry.');
     } finally {
       current.pending--;
+      deliverReply(current);
     }
   });
 }
@@ -521,19 +521,28 @@ function announceHandoff(current, text, captureId) {
   else void speak(current, text);
 }
 
+function deliverReply(current) {
+  const ready = current.readyReply;
+  if (!ready || call !== current) return;
+  if (current.latest !== ready.requestId || current.utteranceId !== ready.captureId) {
+    current.readyReply = null;
+    if (current.latest === ready.requestId) current.latest = null;
+    return;
+  }
+  // Give an in-progress capture time to become a transcript before letting it supersede a reply.
+  if (current.pending || current.voiced >= minVoiceFrames) return;
+  current.readyReply = null;
+  current.latest = null;
+  void speak(current, ready.answer);
+}
+
 async function playReply(current, requestId, sentText, captureId) {
   try {
     const answer = await waitForReply(current, requestId, sentText);
     if (!answer || call !== current || current.latest !== requestId) return;
-    current.latest = null;
     show(progress, '');
-    if (captureId !== current.captureId) return;
-    if (current.pending || current.voiced >= minVoiceFrames) {
-      show(reply, 'Nora: ' + answer);
-      if (!current.pending) listen(current);
-    } else {
-      await speak(current, answer);
-    }
+    current.readyReply = {answer, requestId, captureId};
+    deliverReply(current);
   } catch (error) {
     if (call === current && current.latest === requestId) {
       current.latest = null;
@@ -683,6 +692,7 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
     mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
     resetSpeech(call);
     showMic(call.muted ? 'muted' : 'live');
+    deliverReply(call);
     if (!call.latest && !call.pending && !call.speech) listen(call);
   });
   interrupt.addEventListener('click', () => {

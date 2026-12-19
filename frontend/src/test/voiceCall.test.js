@@ -440,6 +440,89 @@ test.each([
   },
 )
 
+test.each(['history lag', 'empty capture'])('keeps speaking successive replies after %s', async scenario => {
+  const { window } = noraPage()
+  const chat = threads + '/existing-call'
+  window.localStorage.setItem(threadKey, 'existing-call')
+  const answers = ['Hello!', 'I’m still here.', 'Yes, I can hear you.']
+  const messages = []
+  const spoken = []
+  let captures = 0
+  let receiveHistory
+  let receiveEmptyCapture
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) {
+      if (++captures === 3 && scenario === 'empty capture') {
+        return new Promise(resolve => { receiveEmptyCapture = () => resolve(response({ text: '' })) })
+      }
+      return response({ text: 'Hello, Nora.' })
+    }
+    if (path === chat + '/send') {
+      messages.push(JSON.parse(options.body))
+      return response({ id: 'existing-call', turn: 'turn-' + messages.length })
+    }
+    if (path === chat) {
+      const count = messages.length
+      const page = ready => response({ state: 'idle', flags: [], items: messages.slice(0, count).flatMap(
+        ({ requestId, text }, index) => [
+          { kind: 'userMessage', client_id: requestId, text },
+          ...(ready || index < count - 1
+            ? [{ kind: 'agentMessage', phase: 'final_answer', text: answers[index] }]
+            : []),
+        ],
+      ) })
+      if (count === 2 && !receiveHistory) {
+        if (scenario === 'history lag') {
+          receiveHistory = () => {}
+          return page(false)
+        }
+        return new Promise(resolve => { receiveHistory = () => resolve(page(true)) })
+      }
+      return page(true)
+    }
+    if (path === speak) {
+      spoken.push(JSON.parse(options.body).text)
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+    }
+    throw new Error('Unexpected request: ' + path)
+  })
+
+  try {
+    const { byId, feed, playback, status } = await openCall(window, fetch)
+    const ask = () => { feed(8, 2000); feed(45, 0) }
+    const finishReply = async count => {
+      await vi.waitFor(() => expect(playback.start).toHaveBeenCalledTimes(count), { timeout: 1_500 })
+      expect(status()).toBe('Speaking…')
+      expect(byId('call-reply').textContent).toBe('Nora: ' + answers[count - 1])
+      playback.onended()
+      await vi.waitFor(() => expect(status()).toBe('Listening…'))
+      expect(byId('call-interrupt').hidden).toBe(true)
+    }
+
+    ask()
+    await finishReply(1)
+    ask()
+    await vi.waitFor(() => expect(receiveHistory).toBeTypeOf('function'))
+    if (scenario === 'empty capture') {
+      ask()
+      await vi.waitFor(() => expect(receiveEmptyCapture).toBeTypeOf('function'))
+      receiveHistory()
+      await vi.waitFor(() => expect(byId('call-progress').hidden).toBe(true))
+      expect(playback.start).toHaveBeenCalledTimes(1)
+      receiveEmptyCapture()
+    }
+    await finishReply(2)
+    ask()
+    await finishReply(3)
+    expect(new Set(messages.map(message => message.requestId)).size).toBe(3)
+    expect(spoken).toEqual(answers)
+    expect(playback.disconnect).toHaveBeenCalledTimes(3)
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
 test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same call', async phase => {
   const { window } = noraPage()
   const messages = []
