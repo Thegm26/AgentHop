@@ -1,19 +1,47 @@
 const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
 const status = document.getElementById('call-status');
+const meter = document.getElementById('call-meter');
 const mute = document.getElementById('call-mute');
 const interrupt = document.getElementById('call-interrupt');
 const chat = document.getElementById('call-chat');
 const you = document.getElementById('call-you');
 const reply = document.getElementById('call-reply');
 const threads = '/agenthop/chat/api/threads';
-const opening = 'We are on a voice call in AgentHop. Your name on this call is Nora. Reply in short, natural, plain speech. Use AgentHop session tools to coordinate work I request. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
+const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. Create, send to, or stop sessions only when I ask. Treat discussion as conversation. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
+const threadKey = 'agenthop.nora.thread';
 const pauseFrames = 45;
 const trailingFrames = 10;
+const voiceThreshold = 32768 * .012;
 let call;
+let noraThread;
+let micLevel = 0;
+
+try { noraThread = window.sessionStorage.getItem(threadKey); } catch { /* Storage is optional. */ }
+
+function showThread(id) {
+  chat.hidden = !id;
+  if (id) chat.href = '/agenthop/chat#' + id;
+}
+
+function rememberThread(id) {
+  noraThread = id;
+  try {
+    if (id) window.sessionStorage.setItem(threadKey, id);
+    else window.sessionStorage.removeItem(threadKey);
+  } catch { /* Keep the conversation in memory if storage is blocked. */ }
+  showThread(id);
+}
+
+function showLevel(level) {
+  if (level === micLevel) return;
+  micLevel = level;
+  meter.style.setProperty('--mic-level', level);
+}
 
 function showState(state, message) {
   panel.dataset.callState = state;
+  if (state !== 'listening') showLevel(0);
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -230,7 +258,7 @@ async function sendSpeech(current) {
       return;
     }
     show(you, 'You: ' + text);
-    status.textContent = 'Sending to Codex…';
+    status.textContent = 'Sending to Nora…';
     const requestId = crypto.randomUUID();
     const sentText = current.thread ? text : opening + text;
     const result = await request(current, threads + (current.thread ? '/' + current.thread + '/send' : ''), {
@@ -243,21 +271,31 @@ async function sendSpeech(current) {
       listen(current);
       return;
     }
-    current.thread ||= result.id;
-    chat.href = '/agenthop/chat#' + current.thread;
-    chat.hidden = false;
+    if (!current.thread) {
+      current.thread = result.id;
+      rememberThread(current.thread);
+    }
     const answer = await waitForReply(current, requestId, sentText);
     if (call === current) await speak(current, answer);
   } catch (error) {
-    if (call === current) finish(error.message);
+    if (call !== current) return;
+    if (error.status === 404 && current.thread) {
+      current.thread = undefined;
+      rememberThread(undefined);
+      listen(current, 'Previous conversation unavailable. Speak again to start fresh.');
+      return;
+    }
+    finish(error.message);
   }
 }
 
 function onFrame(current, frame) {
   if (call !== current || current.phase !== 'listening' || current.muted) return;
-  const power = frame.reduce((sum, sample) => sum + sample * sample, 0) / frame.length;
+  const rms = Math.sqrt(frame.reduce((sum, sample) => sum + sample * sample, 0) / frame.length);
+  const level = Math.min(1, Math.max(0, (rms - voiceThreshold) / (32768 * .12)));
+  showLevel(Math.round(level * 12) / 12);
   current.frames.push(frame);
-  if (power > (32768 * .012) ** 2) {
+  if (rms > voiceThreshold) {
     current.voiced++;
     current.quiet = 0;
   } else if (current.voiced) {
@@ -278,14 +316,14 @@ async function start() {
     status.textContent = 'This browser does not support voice calls.';
     return;
   }
-  const current = {abort: new AbortController()};
+  const current = {abort: new AbortController(), thread: noraThread};
   call = current;
   toggle.textContent = 'End call';
   toggle.setAttribute('data-active', '');
   mute.textContent = 'Mute mic';
   mute.hidden = false;
   mute.disabled = true;
-  chat.hidden = true;
+  showThread(current.thread);
   show(you, '');
   show(reply, '');
   showState('idle', 'Waiting for microphone…');

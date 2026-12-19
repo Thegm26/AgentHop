@@ -26,7 +26,10 @@
           </div>
           <div class="call-identity">
             <h2 id="call-name">Nora</h2>
-            <p id="call-status" role="status"></p>
+            <div class="call-listening-status">
+              <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
+              <p id="call-status" role="status"></p>
+            </div>
           </div>
           <button id="call-mute" type="button" disabled>Mute mic</button>
           <button id="call-interrupt" type="button" hidden>Interrupt Nora</button>

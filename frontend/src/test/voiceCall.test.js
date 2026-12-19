@@ -76,6 +76,66 @@ test('preserves ordinary pauses and resumes listening after a transcription erro
   }
 })
 
+test('shows microphone activity only while listening with the microphone on', async () => {
+  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const fetch = vi.fn(async () => response({ text: '' }))
+  try {
+    const { byId, feed } = await openCall(window, fetch)
+    const state = () => byId('call-panel').dataset.callState
+    const level = () => Number(byId('call-meter').style.getPropertyValue('--mic-level'))
+    expect(state()).toBe('listening')
+    feed(1, 2000)
+    expect(level()).toBeGreaterThan(0)
+    feed(1, 0)
+    expect(level()).toBe(0)
+    feed(1, 2000)
+    byId('call-mute').click()
+    expect(state()).toBe('idle')
+    feed(8, 2000)
+    expect(level()).toBe(0)
+    expect(fetch).not.toHaveBeenCalled()
+    byId('call-mute').click()
+    feed(8, 2000)
+    expect(level()).toBeGreaterThan(0)
+    byId('call-toggle').click()
+    expect(state()).toBe('idle')
+    expect(level()).toBe(0)
+  } finally {
+    window.close()
+  }
+})
+
+test('rejoins the stored Nora conversation and recovers after it is deleted', async () => {
+  const { window } = new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/' })
+  const id = '01a28e33-ace4-7292-9376-84c39e850a5a'
+  const key = 'agenthop.nora.thread'
+  window.sessionStorage.setItem(key, id)
+  const fetch = vi.fn(async path => {
+    if (path === transcribe) return response({ text: 'Hello Nora.' })
+    if (path === threads + '/' + id + '/send') return response({ detail: 'Conversation not found.' }, 404)
+    if (path === threads) return response({ id: 'new-nora-thread' })
+    return response({}, 502)
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    expect(byId('call-chat').getAttribute('href')).toBe('/agenthop/chat#' + id)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toContain('Speak again to start fresh.'))
+    expect(window.sessionStorage.getItem(key)).toBeNull()
+    expect(byId('call-chat').hidden).toBe(true)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(window.sessionStorage.getItem(key)).toBe('new-nora-thread'))
+    expect(fetch.mock.calls.map(([path]) => path).slice(0, 4)).toEqual([
+      transcribe, threads + '/' + id + '/send', transcribe, threads,
+    ])
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
 test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same call', async phase => {
   const { window } = new JSDOM(board, { runScripts: 'outside-only' })
   const messages = []
