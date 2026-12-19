@@ -14,36 +14,28 @@ function noraPage() {
   return new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/?view=nora' })
 }
 
-async function openCall(window, fetch, { onAcknowledgement = done => queueMicrotask(done) } = {}) {
+async function openCall(window, fetch) {
   const { document } = window
   const playback = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() }
   const track = { addEventListener: vi.fn(), stop: vi.fn() }
   let microphone
-  window.fetch = (path, options) => {
-    if (path === speak && JSON.parse(options.body).text === 'Got it.') {
-      return Promise.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) })
-    }
-    return fetch(path, options)
-  }
+  window.fetch = fetch
   window.AudioContext = class {
     sampleRate = 48000
     audioWorklet = { addModule: async () => {} }
     resume = async () => {}
     close = async () => {}
-    decodeAudioData = async buffer => ({ acknowledgement: buffer.byteLength === 1 })
+    decodeAudioData = async () => ({})
     createMediaStreamSource = () => ({ connect: vi.fn() })
     createBufferSource = () => {
       const source = {
         connect: playback.connect,
         disconnect: playback.disconnect,
         start() {
-          if (source.buffer.acknowledgement) onAcknowledgement(() => source.onended?.())
-          else {
-            playback.onended = () => source.onended?.()
-            playback.start()
-          }
+          playback.onended = () => source.onended?.()
+          playback.start()
         },
-        stop() { if (!source.buffer.acknowledgement) playback.stop() },
+        stop: playback.stop,
       }
       return source
     }
@@ -141,26 +133,28 @@ test('preserves ordinary pauses and resumes listening after a transcription erro
   }
 })
 
-test('Nora acknowledges a request before dispatching it', async () => {
+test('Nora dispatches separate work immediately and speaks the handoff receipt', async () => {
   const { window } = noraPage()
-  let heard
+  let confirmHandoff
   const fetch = vi.fn(async path => {
     if (path === transcribe) return response({ text: 'Open another session to check the build.' })
-    if (path === threads) return response({ id: 'worker-id', turn: 'worker-turn' })
+    if (path === threads) return new Promise(resolve => { confirmHandoff = resolve })
     if (path === speak) return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
     throw new Error('Unexpected request: ' + path)
   })
   try {
-    const { byId, feed, playback, status } = await openCall(window, fetch, { onAcknowledgement: done => { heard = done } })
+    const { byId, feed, playback, status } = await openCall(window, fetch)
     feed(8, 2000)
     feed(45, 0)
-    await vi.waitFor(() => expect(heard).toBeTypeOf('function'))
-    expect(status()).toBe('Got it.')
-    expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe])
-    heard()
+    await vi.waitFor(() => expect(byId('call-handoffs').textContent).toBe('Starting a separate session…'))
+    expect(status()).toBe('Listening…')
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe, threads])
+    expect(playback.start).not.toHaveBeenCalled()
+    expect(JSON.parse(fetch.mock.calls[1][1].body).worker).toBe(true)
+    confirmHandoff(response({ id: 'worker-id', turn: 'worker-turn' }))
     await vi.waitFor(() => expect(playback.start).toHaveBeenCalledOnce())
     expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe, threads, speak])
-    expect(JSON.parse(fetch.mock.calls[1][1].body).worker).toBe(true)
+    expect(JSON.parse(fetch.mock.calls[2][1].body).text).toBe('I started a separate Codex session.')
     expect(byId('call-reply').textContent).toBe('Nora: I started a separate Codex session.')
     byId('call-toggle').click()
   } finally {

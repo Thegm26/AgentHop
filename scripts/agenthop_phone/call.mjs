@@ -229,29 +229,6 @@ function playSpeech(current, speech, audio) {
   });
 }
 
-async function acknowledge(current) {
-  stopSpeaking(current);
-  const speech = {abort: new AbortController()};
-  current.speech = speech;
-  interrupt.hidden = false;
-  showState('listening', 'Got it.');
-  const stopped = new Promise(resolve => speech.abort.signal.addEventListener('abort', () => resolve(null), {once: true}));
-  const timeout = setTimeout(() => speech.abort.abort(), 2500);
-  try {
-    const audio = current.ackAudio || await Promise.race([prepareSpeech(current, speech, 'Got it.').audio, stopped]);
-    if (!audio || speech.abort.signal.aborted) return;
-    current.ackAudio = audio;
-    showState('speaking', 'Got it.');
-    await playSpeech(current, speech, audio);
-  } catch {
-    // Keep the visual acknowledgement visible if voice playback is unavailable.
-    await Promise.race([new Promise(resolve => setTimeout(resolve, 400)), stopped]);
-  } finally {
-    clearTimeout(timeout);
-    if (current.speech === speech) stopSpeaking(current);
-  }
-}
-
 async function speak(current, text) {
   stopSpeaking(current);
   const speech = {abort: new AbortController()};
@@ -349,8 +326,6 @@ function captureSpeech(current) {
         return;
       }
       show(you, 'You: ' + text);
-      await acknowledge(current);
-      if (call !== current) return;
       if (/^nora[.!?\s]*$/i.test(text.trim())) {
         void speak(current, 'I’m here. Go ahead.');
         return;
