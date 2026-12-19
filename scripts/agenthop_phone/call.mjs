@@ -2,13 +2,16 @@ const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
 const status = document.getElementById('call-status');
 const meter = document.getElementById('call-meter');
+const micStatus = document.getElementById('call-mic-status');
 const mute = document.getElementById('call-mute');
 const interrupt = document.getElementById('call-interrupt');
 const chat = document.getElementById('call-chat');
 const you = document.getElementById('call-you');
 const reply = document.getElementById('call-reply');
+const progress = document.getElementById('call-progress');
+const handoffs = document.getElementById('call-handoffs');
 const threads = '/agenthop/chat/api/threads';
-const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. Create, send to, or stop sessions only when I ask. Treat discussion as conversation. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
+const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. When I give you a clear new, independent work request, start a separate Codex session with the task and return to the call as soon as the handoff is confirmed. Treat discussion and follow-ups as part of this call. Send to or stop an existing session only when I ask. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
 const threadKey = 'agenthop.nora.thread';
 const pauseFrames = 45;
 const trailingFrames = 10;
@@ -17,7 +20,22 @@ let call;
 let noraThread;
 let micLevel = 0;
 
-try { noraThread = window.sessionStorage.getItem(threadKey); } catch { /* Storage is optional. */ }
+function restoreThread() {
+  let previous;
+  try { previous = window.sessionStorage.getItem(threadKey); } catch { /* The browser may block storage. */ }
+  try {
+    const saved = window.localStorage.getItem(threadKey);
+    if (previous) {
+      if (!saved) window.localStorage.setItem(threadKey, previous);
+      window.sessionStorage.removeItem(threadKey);
+    }
+    return saved || previous;
+  } catch {
+    return previous || noraThread;
+  }
+}
+
+noraThread = restoreThread();
 
 function showThread(id) {
   chat.hidden = !id;
@@ -27,9 +45,14 @@ function showThread(id) {
 function rememberThread(id) {
   noraThread = id;
   try {
-    if (id) window.sessionStorage.setItem(threadKey, id);
-    else window.sessionStorage.removeItem(threadKey);
-  } catch { /* Keep the conversation in memory if storage is blocked. */ }
+    if (id) window.localStorage.setItem(threadKey, id);
+    else window.localStorage.removeItem(threadKey);
+  } catch {
+    try {
+      if (id) window.sessionStorage.setItem(threadKey, id);
+      else window.sessionStorage.removeItem(threadKey);
+    } catch { /* Keep the conversation in memory when storage is blocked. */ }
+  }
   showThread(id);
 }
 
@@ -41,12 +64,17 @@ function showLevel(level) {
 
 function showState(state, message) {
   panel.dataset.callState = state;
-  if (state !== 'listening') showLevel(0);
   if (status.textContent !== message) status.textContent = message;
 }
 
+function showMic(state) {
+  panel.dataset.micState = state;
+  if (state !== 'live') showLevel(0);
+  show(micStatus, {live: 'Mic on', muted: 'Mic muted'}[state] || '');
+}
+
 function show(element, text) {
-  element.textContent = text;
+  if (element.textContent !== text) element.textContent = text;
   element.hidden = !text;
 }
 
@@ -65,27 +93,54 @@ function finish(message = 'Call ended.') {
   current.mic?.disconnect();
   current.stream?.getTracks().forEach(track => track.stop());
   current.audio?.close().catch(() => {});
-  toggle.textContent = 'Talk to Nora';
+  toggle.textContent = 'Start call';
   toggle.removeAttribute('data-active');
   mute.disabled = true;
   mute.hidden = true;
+  showMic('off');
+  show(progress, '');
   showState('idle', message);
 }
 
 function listen(current, message = 'Listening…') {
   if (call !== current) return;
-  resetSpeech(current);
-  current.phase = 'listening';
-  showState(current.muted ? 'idle' : 'listening', current.muted ? 'Mic muted' : message);
+  showState(current.muted ? 'idle' : 'listening', current.muted && message === 'Listening…' ? 'Idle' : message);
 }
 
-async function request(current, path, options = {}) {
-  const response = await fetch(path, {...options, signal: current.abort.signal, cache: 'no-store'});
-  if (!response.ok) {
-    const result = await response.json().catch(() => ({}));
-    throw Object.assign(new Error(result?.detail || 'AgentHop could not complete the request.'), {status: response.status});
+async function bounded(signal, milliseconds, message, operation) {
+  const abort = new AbortController();
+  const cancel = () => abort.abort(signal.reason);
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, {once: true});
+  const timer = setTimeout(() => abort.abort(Object.assign(new Error(message), {status: 408})), milliseconds);
+  let rejectOnAbort;
+  const stopped = new Promise((_, reject) => {
+    rejectOnAbort = () => reject(abort.signal.reason);
+    if (abort.signal.aborted) rejectOnAbort();
+    else abort.signal.addEventListener('abort', rejectOnAbort, {once: true});
+  });
+  try {
+    return await Promise.race([operation(abort.signal), stopped]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    abort.signal.removeEventListener('abort', rejectOnAbort);
   }
-  return response.json();
+}
+
+function request(current, path, options = {}) {
+  const transcription = path.endsWith('/transcribe');
+  const message = options.method === 'POST' && !transcription
+    ? 'Delivery timed out. Check AgentHop before repeating the request.'
+    : 'AgentHop did not respond in time.';
+  return bounded(current.abort.signal, transcription ? 35_000 : 12_000, message, async signal => {
+    const response = await fetch(path, {...options, signal, cache: 'no-store'});
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw Object.assign(new Error(result?.detail || 'AgentHop could not complete the request.'), {status: response.status});
+    }
+    return response.json();
+  });
 }
 
 function wav(frames, sampleRate) {
@@ -136,17 +191,17 @@ function speechChunks(text) {
 
 function prepareSpeech(current, speech, text) {
   const prepared = {ready: false};
-  prepared.audio = (async () => {
+  prepared.audio = bounded(speech.abort.signal, 12_000, 'Speech generation timed out.', async signal => {
     const response = await fetch('/agenthop/chat/api/speak', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({text}),
-      signal: speech.abort.signal,
+      signal,
       cache: 'no-store',
     });
     if (!response.ok) throw new Error('Speech generation failed.');
     return current.audio.decodeAudioData(await response.arrayBuffer());
-  })();
+  });
   const settle = () => { prepared.ready = true; };
   prepared.audio.then(settle, settle);
   return prepared;
@@ -174,11 +229,34 @@ function playSpeech(current, speech, audio) {
   });
 }
 
+async function acknowledge(current) {
+  stopSpeaking(current);
+  const speech = {abort: new AbortController()};
+  current.speech = speech;
+  interrupt.hidden = false;
+  showState('listening', 'Got it.');
+  const stopped = new Promise(resolve => speech.abort.signal.addEventListener('abort', () => resolve(null), {once: true}));
+  const timeout = setTimeout(() => speech.abort.abort(), 2500);
+  try {
+    const audio = current.ackAudio || await Promise.race([prepareSpeech(current, speech, 'Got it.').audio, stopped]);
+    if (!audio || speech.abort.signal.aborted) return;
+    current.ackAudio = audio;
+    showState('speaking', 'Got it.');
+    await playSpeech(current, speech, audio);
+  } catch {
+    // Keep the visual acknowledgement visible if voice playback is unavailable.
+    await Promise.race([new Promise(resolve => setTimeout(resolve, 400)), stopped]);
+  } finally {
+    clearTimeout(timeout);
+    if (current.speech === speech) stopSpeaking(current);
+  }
+}
+
 async function speak(current, text) {
+  stopSpeaking(current);
   const speech = {abort: new AbortController()};
   current.speech = speech;
   show(reply, 'Nora: ' + text);
-  current.phase = 'speaking';
   interrupt.hidden = false;
   const chunks = speechChunks(text);
   let message = 'Listening…';
@@ -199,73 +277,183 @@ async function speak(current, text) {
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
-  listen(current, message);
+  if (current.latest && message === 'Listening…') showState('thinking', 'Working…');
+  else listen(current, message);
 }
 
 async function waitForReply(current, requestId, sentText) {
-  const expires = Date.now() + 300_000;
+  const expires = Date.now() + 30_000;
+  const watching = () => call === current && current.latest === requestId;
   let failures = 0;
-  while (call === current && Date.now() < expires) {
+  while (watching() && Date.now() < expires) {
     let page;
     try {
       page = await request(current, threads + '/' + current.thread);
-      if (call !== current) return;
+      if (!watching()) return;
       failures = 0;
     } catch (error) {
-      if (call !== current) return;
+      if (!watching()) return;
       if (!(error instanceof TypeError || error.status === 408 || error.status === 429 || error.status >= 500) || ++failures > 3) throw error;
-      showState('thinking', 'Reconnecting to the call…');
+      if (!current.pending) showState('thinking', 'Reconnecting to the call…');
       await new Promise(resolve => setTimeout(resolve, 750 * failures));
       continue;
     }
     if (page.turn_error) throw new Error(page.turn_error);
     if (page.state === 'systemError' || page.read_only) throw new Error('The call chat is unavailable.');
-    if (page.flags.includes('waitingOnApproval') || page.flags.includes('waitingOnUserInput')) {
-      showState('idle', 'Nora needs input in the call chat.');
-    } else {
-      showState('thinking', 'Working…');
+    if (!current.pending && !current.speech) {
+      if (page.flags.includes('waitingOnApproval') || page.flags.includes('waitingOnUserInput')) {
+        showState('idle', 'Nora needs input in the call chat.');
+      } else {
+        showState('thinking', 'Working…');
+      }
     }
-    const start = page.items.findIndex(item =>
-      item.kind === 'userMessage' && (item.client_id === requestId || item.text === sentText));
-    if (start >= 0 && page.state !== 'active' && !page.refining) {
+    const start = page.items.findLastIndex(item =>
+      item.kind === 'userMessage' && (item.client_id ? item.client_id === requestId : item.text === sentText));
+    if (start >= 0) {
       const turn = page.items.slice(start + 1);
       const next = turn.findIndex(item => item.kind === 'userMessage');
-      const last = (next < 0 ? turn : turn.slice(0, next)).findLast(item => item.kind === 'agentMessage');
-      if (last?.text) return last.text;
+      const items = next < 0 ? turn : turn.slice(0, next);
+      const last = items.findLast(item => item.kind === 'agentMessage');
+      const final = items.findLast(item => item.kind === 'agentMessage' && item.phase === 'final_answer');
+      if (final?.text) return final.text;
+      if (page.state !== 'active' && !page.refining) {
+        if (last?.text && !last.phase) return last.text;
+        if (page.state === 'idle' || page.state === 'notLoaded') {
+          throw new Error('Nora finished without a reply. Speak again to continue.');
+        }
+      }
+      if (!current.pending) {
+        const activity = items.findLast(item => item.status === 'inProgress');
+        const detail = {commandExecution: 'Running a command…', fileChange: 'Editing files…'}[activity?.kind];
+        show(progress, [last?.text, detail].filter(Boolean).join('\n'));
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 850));
   }
-  if (call === current) throw new Error('Reply timed out. Check the call chat.');
+  if (watching()) throw new Error('Nora has not answered yet. You can keep talking or check the call chat.');
 }
 
-async function sendSpeech(current) {
-  current.phase = 'transcribing';
-  showState('thinking', 'Transcribing…');
+function captureSpeech(current) {
   const end = current.frames.length - Math.max(0, current.quiet - trailingFrames);
   const body = wav(current.frames.slice(0, end), current.audio.sampleRate);
   resetSpeech(current);
-  let text;
+  current.pending++;
+  current.transcriptions = current.transcriptions.then(async () => {
+    try {
+      if (call !== current) return;
+      showState('thinking', 'Transcribing…');
+      const {text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body});
+      if (call !== current) return;
+      if (!text) {
+        if (!current.latest) listen(current);
+        return;
+      }
+      show(you, 'You: ' + text);
+      await acknowledge(current);
+      if (call !== current) return;
+      if (/^nora[.!?\s]*$/i.test(text.trim())) {
+        void speak(current, 'I’m here. Go ahead.');
+        return;
+      }
+      const task = separateTask(text);
+      if (task) {
+        if (current.latest) showState('thinking', 'Working…');
+        else listen(current);
+        void startSeparateWork(current, task);
+        return;
+      }
+      current.pending++;
+      current.outgoing = current.outgoing.then(async () => {
+        try {
+          if (call === current) await sendSpeech(current, text);
+        } finally {
+          current.pending--;
+        }
+      });
+    } catch (error) {
+      if (call === current) listen(current, error.message + ' Speak again to retry.');
+    } finally {
+      current.pending--;
+    }
+  });
+}
+
+function separateTask(text) {
+  const command = text.trim().replace(/^(?:(?:nora|by the way|please)[,\s]+)*/i, '');
+  const start = /^(?:open|start|create|launch|spawn)\s+(?:up\s+)?(?:a\s+)?(?:new|another|separate)\s+(?:codex\s+)?(?:session|chat|task|one)\b\s*(?:to\s+|and\s+|for\s+|[,:]\s*)/i;
+  const inSeparate = /^in\s+(?:a\s+)?(?:new|another|separate)\s+(?:codex\s+)?(?:session|chat)\b[,:]?\s+/i;
+  const prefix = command.match(start) || command.match(inSeparate);
+  return prefix ? command.slice(prefix[0].length).trim() : '';
+}
+
+function postVoice(current, path, text, requestId, worker = false) {
+  return request(current, path, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({text, requestId, voice: true, ...(worker ? {worker} : {})}),
+  });
+}
+
+async function startSeparateWork(current, task) {
+  const item = document.createElement('li');
+  item.textContent = 'Starting a separate session…';
+  handoffs.hidden = false;
+  handoffs.prepend(item);
   try {
-    ({text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body}));
-  } catch (error) {
-    if (call === current) listen(current, error.message + ' Speak again to retry.');
-    return;
-  }
-  try {
+    const result = await postVoice(current, threads, 'Work on this request here as a separate task.\n\n' + task,
+      crypto.randomUUID(), true);
     if (call !== current) return;
-    if (!text) {
-      listen(current);
+    if (!result.id) {
+      item.textContent = result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.';
+      announceHandoff(current, item.textContent);
       return;
     }
-    show(you, 'You: ' + text);
-    status.textContent = 'Sending to Nora…';
+    const link = document.createElement('a');
+    link.href = '/agenthop/?session=' + encodeURIComponent(result.id);
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = task;
+    item.replaceChildren(result.turn ? 'Started · ' : 'Submitted · ', link);
+    announceHandoff(current, result.turn ? 'I started a separate Codex session.' : 'I submitted the task to a separate Codex session.');
+  } catch (error) {
+    if (call !== current) return;
+    item.textContent = 'Session start could not be confirmed. ' + error.message;
+    announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.');
+  }
+}
+
+function announceHandoff(current, text) {
+  if (current.speech || current.pending || current.voiced) show(reply, 'Nora: ' + text);
+  else void speak(current, text);
+}
+
+async function playReply(current, requestId, sentText) {
+  try {
+    const answer = await waitForReply(current, requestId, sentText);
+    if (!answer || call !== current || current.latest !== requestId) return;
+    current.latest = null;
+    show(progress, '');
+    if (current.pending || current.voiced) {
+      show(reply, 'Nora: ' + answer);
+      if (!current.pending) listen(current);
+    } else {
+      await speak(current, answer);
+    }
+  } catch (error) {
+    if (call === current && current.latest === requestId) {
+      current.latest = null;
+      show(progress, '');
+      listen(current, error.message);
+    }
+  }
+}
+
+async function sendSpeech(current, text) {
+  try {
+    showState('thinking', 'Sending to Nora…');
     const requestId = crypto.randomUUID();
     const sentText = current.thread ? text : opening + text;
-    const result = await request(current, threads + (current.thread ? '/' + current.thread + '/send' : ''), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text: sentText, requestId, voice: true}),
-    });
+    const result = await postVoice(current, threads + (current.thread ? '/' + current.thread + '/send' : ''),
+      sentText, requestId);
     if (call !== current) return;
     if (result.cancelled) {
       listen(current);
@@ -275,22 +463,32 @@ async function sendSpeech(current) {
       current.thread = result.id;
       rememberThread(current.thread);
     }
-    const answer = await waitForReply(current, requestId, sentText);
-    if (call === current) await speak(current, answer);
+    current.latest = requestId;
+    show(progress, '');
+    showState('thinking', 'Working…');
+    void playReply(current, requestId, sentText);
   } catch (error) {
     if (call !== current) return;
     if (error.status === 404 && current.thread) {
+      current.latest = null;
+      const saved = restoreThread();
+      if (saved && saved !== current.thread) {
+        current.thread = saved;
+        showThread(saved);
+        listen(current, 'Saved conversation restored. Speak again to continue.');
+        return;
+      }
       current.thread = undefined;
       rememberThread(undefined);
       listen(current, 'Previous conversation unavailable. Speak again to start fresh.');
       return;
     }
-    finish(error.message);
+    listen(current, error.message);
   }
 }
 
 function onFrame(current, frame) {
-  if (call !== current || current.phase !== 'listening' || current.muted) return;
+  if (call !== current || current.muted) return;
   const rms = Math.sqrt(frame.reduce((sum, sample) => sum + sample * sample, 0) / frame.length);
   const level = Math.min(1, Math.max(0, (rms - voiceThreshold) / (32768 * .12)));
   showLevel(Math.round(level * 12) / 12);
@@ -298,25 +496,29 @@ function onFrame(current, frame) {
   if (rms > voiceThreshold) {
     current.voiced++;
     current.quiet = 0;
+    if (current.voiced >= 8 && current.speech) {
+      stopSpeaking(current);
+      listen(current);
+    }
   } else if (current.voiced) {
     current.quiet++;
   } else if (current.frames.length > 10) {
     current.frames.shift();
   }
   if (current.quiet < pauseFrames && current.frames.length < current.maxFrames) return;
-  if (current.voiced >= 8) void sendSpeech(current);
+  if (current.voiced >= 8) captureSpeech(current);
   else resetSpeech(current);
 }
 
 async function start() {
   const Audio = window.AudioContext || window.webkitAudioContext;
-  panel.hidden = false;
-  toggle.setAttribute('aria-expanded', 'true');
   if (!navigator.mediaDevices?.getUserMedia || !Audio) {
     status.textContent = 'This browser does not support voice calls.';
     return;
   }
-  const current = {abort: new AbortController(), thread: noraThread};
+  noraThread = restoreThread();
+  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(),
+    transcriptions: Promise.resolve(), pending: 0};
   call = current;
   toggle.textContent = 'End call';
   toggle.setAttribute('data-active', '');
@@ -326,6 +528,7 @@ async function start() {
   showThread(current.thread);
   show(you, '');
   show(reply, '');
+  show(progress, '');
   showState('idle', 'Waiting for microphone…');
   try {
     current.audio = new Audio();
@@ -350,27 +553,48 @@ async function start() {
     stream.getAudioTracks()[0].addEventListener('ended', () => {
       if (call === current) finish('Microphone disconnected.');
     });
+    resetSpeech(current);
     mute.disabled = false;
-    listen(current);
+    showMic('live');
+    listen(current, current.thread ? 'Resumed. Listening…' : 'Listening…');
   } catch (error) {
     if (call === current) finish(error.name === 'NotAllowedError' ? 'Allow microphone access and start the call again.' : 'Could not open the microphone.');
   }
 }
 
-toggle.addEventListener('click', () => {
-  if (call) finish();
-  else void start();
-});
-mute.addEventListener('click', () => {
-  call.muted = !call.muted;
-  call.stream.getAudioTracks().forEach(track => { track.enabled = !call.muted; });
-  mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
-  if (call.phase === 'listening') listen(call);
-});
-interrupt.addEventListener('click', () => {
-  if (!call?.speech) return;
-  stopSpeaking(call);
-  listen(call);
-});
-window.addEventListener('pagehide', () => finish());
-toggle.hidden = false;
+if (new URLSearchParams(location.search).get('view') === 'nora') {
+  document.querySelector('.agenthop-home').remove();
+  document.title = 'Nora · AgentHop';
+  panel.hidden = false;
+  showThread(noraThread);
+  toggle.addEventListener('click', () => {
+    if (call) finish();
+    else void start();
+  });
+  mute.addEventListener('click', () => {
+    call.muted = !call.muted;
+    call.stream.getAudioTracks().forEach(track => { track.enabled = !call.muted; });
+    mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
+    resetSpeech(call);
+    showMic(call.muted ? 'muted' : 'live');
+    if (!call.latest && !call.pending && !call.speech) listen(call);
+  });
+  interrupt.addEventListener('click', () => {
+    if (!call?.speech) return;
+    stopSpeaking(call);
+    listen(call);
+  });
+  window.addEventListener('pagehide', () => finish());
+} else {
+  const launcher = document.getElementById('open-nora');
+  let noraWindow;
+  launcher.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (!noraWindow || noraWindow.closed) {
+      noraWindow = window.open(launcher.href, launcher.target, 'popup,width=500,height=680');
+    }
+    if (!noraWindow) return;
+    event.preventDefault();
+    noraWindow.focus();
+  });
+}

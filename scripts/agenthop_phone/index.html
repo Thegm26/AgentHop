@@ -14,30 +14,7 @@
       <button id="mobile-session-back" type="button">All sessions</button>
       <button id="mobile-chat-actions" type="button" aria-expanded="false" aria-controls="board-actions">Actions</button>
       <h1 id="sessions-heading">Codex sessions</h1>
-      <button id="call-toggle" type="button" aria-controls="call-panel" aria-expanded="false" hidden>Talk to Nora</button>
-      <div id="call-panel" role="region" aria-labelledby="call-name" hidden>
-        <div class="call-controls">
-          <div class="call-avatar" aria-hidden="true">
-            <span class="call-avatar-antenna"></span>
-            <span class="call-avatar-face">
-              <span class="call-avatar-eyes"></span>
-              <span class="call-avatar-mouth"></span>
-            </span>
-          </div>
-          <div class="call-identity">
-            <h2 id="call-name">Nora</h2>
-            <div class="call-listening-status">
-              <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
-              <p id="call-status" role="status"></p>
-            </div>
-          </div>
-          <button id="call-mute" type="button" disabled>Mute mic</button>
-          <button id="call-interrupt" type="button" hidden>Interrupt Nora</button>
-          <a id="call-chat" target="_blank" rel="noopener" hidden>Open call chat</a>
-        </div>
-        <p id="call-you" hidden></p>
-        <p id="call-reply" aria-live="polite" hidden></p>
-      </div>
+      <a id="open-nora" href="/agenthop/?view=nora" target="AgentHopNora">Open Nora</a>
     </header>
     <aside class="board-actions" id="board-actions" aria-label="Workspace controls">
       <button id="new-session" class="primary" type="button">New chat</button>
@@ -80,6 +57,37 @@
         <iframe class="session-chat-frame" title="Codex conversation" hidden></iframe>
       </section>
     </template>
+  </main>
+  <main id="call-panel" class="nora-window" aria-labelledby="call-name" data-call-state="idle" hidden>
+    <header class="call-identity">
+      <div class="call-avatar" aria-hidden="true">
+        <span class="call-avatar-antenna"></span>
+        <span class="call-avatar-face">
+          <span class="call-avatar-eyes"></span>
+          <span class="call-avatar-mouth"></span>
+        </span>
+      </div>
+      <div>
+        <h1 id="call-name">Nora</h1>
+        <div class="call-listening-status">
+          <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span id="call-mic-status" hidden></span>
+        </div>
+        <p id="call-status" role="status">Call idle</p>
+      </div>
+    </header>
+    <div class="call-controls">
+      <button id="call-toggle" type="button">Start call</button>
+      <button id="call-mute" type="button" hidden disabled>Mute mic</button>
+      <button id="call-interrupt" type="button" hidden>Interrupt Nora</button>
+      <a id="call-chat" target="_blank" rel="noopener" hidden>Call history</a>
+    </div>
+    <div class="call-conversation">
+      <p id="call-you" hidden></p>
+      <p id="call-progress" aria-live="polite" hidden></p>
+      <p id="call-reply" aria-live="polite" hidden></p>
+      <ul id="call-handoffs" aria-label="Separate work sessions" aria-live="polite" hidden></ul>
+    </div>
   </main>
 </body>
 </html>

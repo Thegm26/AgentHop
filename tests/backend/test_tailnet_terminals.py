@@ -773,6 +773,70 @@ def test_controller_queues_followups_and_runs_them_in_order(tmp_path, monkeypatc
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
+@pytest.mark.parametrize("turn_ends_during_steer", [False, True])
+def test_voice_followup_steers_active_turn_or_starts_after_it_ends(
+        tmp_path, monkeypatch, dashboard, turn_ends_during_steer):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from session_control import SessionControl, engine
+
+    async def scenario():
+        control = SessionControl()
+        control.new_threads.add(OLD_THREAD)
+        active = True
+        calls = []
+
+        class Client:
+            async def request(self, method, **params):
+                nonlocal active
+                if method == "thread/turns/list":
+                    return {"data": [{"id": "running", "status": "inProgress"}]} if active else {"data": []}
+                if method == "turn/steer":
+                    calls.append(method)
+                    assert params["expectedTurnId"] == "running"
+                    assert params["clientUserMessageId"] == "followup"
+                    assert params["input"][0]["text"] == "By the way, check the tests."
+                    if turn_ends_during_steer:
+                        active = False
+                        raise engine.RpcError({"message": "Turn already finished"})
+                    return {"turnId": "running"}
+                if method == "thread/read":
+                    return {"thread": {"status": {"type": "idle"}}}
+                if method == "thread/resume":
+                    return {}
+                assert method == "turn/start"
+                calls.append(method)
+                assert params["input"][0]["text"] == "By the way, check the tests."
+                return {"turn": {"id": "next"}}
+
+        @asynccontextmanager
+        async def connect(path):
+            yield Client(), None
+
+        async def route(thread_id, *, writing):
+            return SimpleNamespace(path="test", home=tmp_path), None, "live"
+
+        async def follow(*args):
+            return "Checked."
+
+        monkeypatch.setattr(engine, "RUNTIME", tmp_path)
+        monkeypatch.setattr(engine, "connect", connect)
+        monkeypatch.setattr(engine.chat, "route", route)
+        monkeypatch.setattr(SessionControl, "follow", follow)
+        result = await control.submit(OLD_THREAD, "By the way, check the tests.", "followup", voice=True)
+        expected = {"id": OLD_THREAD, "turn": "next"} if turn_ends_during_steer else {
+            "id": OLD_THREAD, "turn": "running", "steered": True,
+        }
+        assert result == expected
+        restarted = SessionControl()
+        restarted.new_threads.add(OLD_THREAD)
+        assert await restarted.submit(OLD_THREAD, "By the way, check the tests.", "followup", voice=True) == expected
+        assert calls == (["turn/steer", "turn/start"] if turn_ends_during_steer else ["turn/steer"])
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
 def test_chat_reads_previous_profile_after_switch(tmp_path, monkeypatch, dashboard):
     engine = importlib.import_module("codex_chat")
     shared = tmp_path / ".codex"
@@ -941,9 +1005,10 @@ def test_roster_distinguishes_running_waiting_and_open(monkeypatch, dashboard):
 def test_new_chat_can_be_created_with_tailscale_identity_alone(monkeypatch, dashboard):
     result = {"id": "01911111-1234-7123-8123-123456789abc"}
 
-    async def start(message, request_id, submission):
+    async def start(message, request_id, submission, *, worker=False):
         assert not submission.cancelled
         assert message == "List sessions"
+        assert not worker
         return result
 
     monkeypatch.setattr(dashboard.control, "start", start)

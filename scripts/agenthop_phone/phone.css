@@ -39,16 +39,19 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
 :focus-visible { outline: 2px solid #a9e3d5; outline-offset: 3px; }
 .agenthop-home { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; max-width: 120rem; padding-bottom: 1.2rem; }
 .board-header { flex-wrap: wrap; }
-#call-toggle { margin-inline-start: auto; }
-#call-toggle[data-active] { color: #ffc6bc; }
-#call-panel { flex-basis: 100%; padding: .8rem; background: #18232b; border: 1px solid #40545c; border-radius: .8rem; }
+#open-nora { margin: 0 0 0 auto; padding: .5rem .75rem; min-height: 44px; align-content: center; border: 1px solid #526970; border-radius: .55rem; background: #202e36; }
+#call-toggle { color: #10251f; background: #a9e3d5; border-color: #a9e3d5; font-weight: 650; }
+#call-toggle[data-active] { color: #ffc6bc; background: #30272b; border-color: #885e61; }
+.nora-window { max-width: 34rem; padding: clamp(1.25rem, 5vw, 2rem); }
 .call-controls { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; }
-.call-identity { flex: 1 1 7rem; min-width: 0; }
+.call-identity { justify-content: flex-start; gap: 1rem; margin-bottom: 1.15rem; }
 #call-name { margin: 0; line-height: 1.15; }
-#call-status { color: #b7c9d0; font-size: .88rem; }
+#call-status { color: #b7c9d0; }
+#call-mic-status { color: #a9e3d5; font-size: .82rem; }
+[data-mic-state="muted"] #call-mic-status { color: #ffc6bc; }
 .call-listening-status { display: flex; align-items: center; gap: .45rem; }
 #call-meter { display: none; flex: 0 0 auto; align-items: center; gap: 2px; color: #a9e3d5; }
-[data-call-state="listening"] #call-meter { display: inline-flex; }
+[data-mic-state="live"] #call-meter { display: inline-flex; }
 #call-meter i {
   width: 3px; height: .85rem; border-radius: 2px; background: currentColor;
   transform: scaleY(calc(.19 + var(--mic-level, 0) * var(--sensitivity, .58)));
@@ -57,7 +60,7 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
 #call-meter i:nth-child(2) { --sensitivity: .81; }
 #call-meter i:nth-child(3) { --sensitivity: .42; }
 .call-avatar {
-  position: relative; display: grid; place-items: center; flex: 0 0 3.25rem;
+  position: relative; display: grid; place-items: center; flex: 0 0 4.25rem;
   aspect-ratio: 1; background: #243f41; border-radius: .8rem; color: #a9e3d5;
 }
 .call-avatar-face {
@@ -66,7 +69,7 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
   margin-top: .25rem;
 }
 .call-avatar-antenna {
-  position: absolute; top: .36rem; left: calc(50% - .15rem); width: .3rem; height: .3rem;
+  position: absolute; top: .65rem; left: calc(50% - .15rem); width: .3rem; height: .3rem;
   border-radius: 50%; background: currentColor;
 }
 .call-avatar-antenna::after {
@@ -95,9 +98,13 @@ a { display: inline-block; margin-top: 1rem; color: #a9e3d5; text-underline-offs
   [data-call-state="speaking"] .call-avatar-mouth { height: .32rem; }
 }
 .call-controls a, #call-panel p { margin: 0; overflow-wrap: anywhere; }
-.call-controls a { min-height: 44px; align-content: center; }
-#call-panel > p { margin-top: .45rem; max-height: 4.5em; overflow-y: auto; }
-#call-you { color: #b7c9d0; }
+.call-controls a { min-height: 44px; align-content: center; padding-inline: .35rem; }
+.call-conversation { display: grid; gap: .75rem; margin-top: 1.1rem; }
+.call-conversation p { white-space: pre-wrap; }
+#call-you, #call-progress { color: #b7c9d0; }
+#call-handoffs { list-style: none; margin: 0; padding: 0; color: #b7c9d0; }
+#call-handoffs li { padding: .6rem 0; border-top: 1px solid #40545c; overflow-wrap: anywhere; }
+#call-handoffs a { display: inline; margin: 0; }
 .board-actions {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

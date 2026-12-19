@@ -1,4 +1,5 @@
 (() => {
+  if (new URLSearchParams(location.search).get("view") === "nora") return;
   const $ = id => document.getElementById(id);
   const threadId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const statuses = {running: "Running", waiting: "Waiting", open: "Open", error: "Error"};
@@ -13,6 +14,7 @@
   const unarchiving = new Set();
   const deleting = new Set();
   const dismissKey = "agenthop.dismissed-unsaved-chats";
+  const noraKey = "agenthop.nora.thread";
   const dismissed = new Set();
   const linkedId = new URLSearchParams(location.search).get("session");
   const orderKey = "agenthop.session-pane-order";
@@ -40,6 +42,7 @@
     return slot;
   }
   let rows = new Map();
+  let noraThread;
   let activeRows = [];
   let unlinkedTerminals = [];
   const terminalPanes = new Map();
@@ -262,7 +265,8 @@
     renderAccounts();
     renderArchive();
     for (const slot of [...panes]) {
-      if (rows.get(slot.id)?.empty_failed_chat || (isArchived(rows.get(slot.id)) && !slot.resuming)) removePane(slot);
+      if (slot.id === noraThread || rows.get(slot.id)?.empty_failed_chat ||
+          (isArchived(rows.get(slot.id)) && !slot.resuming)) removePane(slot);
     }
     const replacements = new Map(activeRows.filter(row => row.forked_from && row.forked_from !== linkedId &&
       rows.get(row.forked_from)?.archived_in_agenthop && !rows.get(row.forked_from).state).map(row => [row.forked_from, row]));
@@ -679,11 +683,13 @@
     try {
       const data = await request("session-overview");
       if (current !== overviewVersion) return;
-      const next = JSON.stringify([data.threads, data.unlinked_terminals]);
+      try { noraThread = localStorage.getItem(noraKey) || sessionStorage.getItem(noraKey); } catch { /* Storage is optional. */ }
+      const workThreads = data.threads.filter(row => row.id !== noraThread);
+      const next = JSON.stringify([workThreads, data.unlinked_terminals, noraThread]);
       if (next === snapshot && !panes.some(pane => pane.pending)) return;
       snapshot = next;
-      rows = new Map(data.threads.map(row => [row.id, row]));
-      activeRows = data.threads.filter(row => row.state && !isArchived(row) && !row.parent && !row.is_agent &&
+      rows = new Map(workThreads.map(row => [row.id, row]));
+      activeRows = workThreads.filter(row => row.state && !isArchived(row) && !row.parent && !row.is_agent &&
         !deleted.has(row.id) && !row.empty_failed_chat && !dismissed.has(row.id));
       unlinkedTerminals = data.unlinked_terminals ?? [];
       titleCounts = new Map();
@@ -762,6 +768,9 @@
     $("mobile-chat-actions").focus();
   });
   $("refresh-usage").addEventListener("click", () => refreshUsage(true));
+  addEventListener("storage", event => {
+    if (event.key === noraKey) refresh();
+  });
   $("resume-all").addEventListener("click", resumeAll);
   desktopButton.addEventListener("click", () => updateDesktop(desktopHidden ? "restore" : "hide"));
   if (/^#sessions?=/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);

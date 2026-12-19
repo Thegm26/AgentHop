@@ -333,7 +333,8 @@ async def chat_response(request, thread_id, action):
             if not isinstance(request_id, str) or not THREAD_ID.fullmatch(request_id):
                 raise ChatError("Invalid message ID.", 400)
             if data.get("voice") is True:
-                result = await control.submit(thread_id, message, request_id, voice=True)
+                options = {"worker": True} if not thread_id and data.get("worker") is True else {}
+                result = await control.submit(thread_id, message, request_id, voice=True, **options)
             else:
                 result = await control.submit(thread_id, message, request_id)
         elif request.method == "POST" and action == "stop":

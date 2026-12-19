@@ -4,24 +4,49 @@ import { expect, test, vi } from 'vitest'
 
 const board = readFileSync('../scripts/agenthop_phone/index.html', 'utf8')
 const call = readFileSync('../scripts/agenthop_phone/call.mjs', 'utf8')
+const sessions = readFileSync('../scripts/agenthop_phone/sessions.js', 'utf8')
 const transcribe = '/agenthop/chat/api/transcribe'
 const speak = '/agenthop/chat/api/speak'
 const threads = '/agenthop/chat/api/threads'
+const threadKey = 'agenthop.nora.thread'
 
-async function openCall(window, fetch) {
+function noraPage() {
+  return new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/?view=nora' })
+}
+
+async function openCall(window, fetch, { onAcknowledgement = done => queueMicrotask(done) } = {}) {
   const { document } = window
   const playback = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() }
   const track = { addEventListener: vi.fn(), stop: vi.fn() }
   let microphone
-  window.fetch = fetch
+  window.fetch = (path, options) => {
+    if (path === speak && JSON.parse(options.body).text === 'Got it.') {
+      return Promise.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) })
+    }
+    return fetch(path, options)
+  }
   window.AudioContext = class {
     sampleRate = 48000
     audioWorklet = { addModule: async () => {} }
     resume = async () => {}
     close = async () => {}
-    decodeAudioData = async () => ({})
+    decodeAudioData = async buffer => ({ acknowledgement: buffer.byteLength === 1 })
     createMediaStreamSource = () => ({ connect: vi.fn() })
-    createBufferSource = () => playback
+    createBufferSource = () => {
+      const source = {
+        connect: playback.connect,
+        disconnect: playback.disconnect,
+        start() {
+          if (source.buffer.acknowledgement) onAcknowledgement(() => source.onended?.())
+          else {
+            playback.onended = () => source.onended?.()
+            playback.start()
+          }
+        },
+        stop() { if (!source.buffer.acknowledgement) playback.stop() },
+      }
+      return source
+    }
   }
   window.AudioWorkletNode = class {
     port = {}
@@ -40,8 +65,10 @@ async function openCall(window, fetch) {
   const byId = id => document.getElementById(id)
   const status = () => byId('call-status').textContent
   window.eval(call)
+  expect(document.querySelector('.agenthop-home')).toBeNull()
+  expect(byId('call-panel').hidden).toBe(false)
   byId('call-toggle').click()
-  await vi.waitFor(() => expect(status()).toBe('Listening…'))
+  await vi.waitFor(() => expect(status()).toMatch(/Listening…$/))
 
   function feed(count, level) {
     const data = new Int16Array(960).fill(level)
@@ -55,8 +82,46 @@ function response(body, status = 200) {
   return { ok: status < 400, status, json: async () => body }
 }
 
+test('Masterview opens and refocuses a separate Nora window', () => {
+  const { window } = new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/' })
+  const focus = vi.fn()
+  window.open = vi.fn(() => ({ focus, closed: false }))
+  try {
+    window.eval(call)
+    expect(window.document.getElementById('call-panel').hidden).toBe(true)
+    const launcher = window.document.getElementById('open-nora')
+    launcher.click()
+    launcher.click()
+    expect(window.open).toHaveBeenCalledExactlyOnceWith(launcher.href, 'AgentHopNora', 'popup,width=500,height=680')
+    expect(focus).toHaveBeenCalledTimes(2)
+  } finally {
+    window.close()
+  }
+})
+
+test('Masterview removes the Nora chat from work panes when the call window saves it', async () => {
+  const { window } = new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/' })
+  const nora = '01a28e33-ace4-7292-9376-84c39e850a5a'
+  const work = '01a28e33-ace4-7292-9376-84c39e850a5b'
+  window.matchMedia = () => ({ matches: false })
+  window.fetch = async path => path.endsWith('session-overview') ? response({ threads: [
+    { id: nora, title: 'Nora call', state: 'running' },
+    { id: work, title: 'Build tests', state: 'running' },
+  ] }) : response({ accounts: [], hidden: false })
+  const panes = () => Array.from(window.document.querySelectorAll('#session-workspace iframe'), frame => frame.title)
+  try {
+    window.eval(sessions)
+    await vi.waitFor(() => expect(panes()).toEqual(['Nora call', 'Build tests']))
+    window.localStorage.setItem(threadKey, nora)
+    window.dispatchEvent(new window.StorageEvent('storage', { key: threadKey, newValue: nora }))
+    await vi.waitFor(() => expect(panes()).toEqual(['Build tests']))
+  } finally {
+    window.close()
+  }
+})
+
 test('preserves ordinary pauses and resumes listening after a transcription error', async () => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const { window } = noraPage()
   const fetch = vi.fn(async () => response({ detail: 'Transcription unavailable.' }, 503))
   try {
     const { byId, feed, status } = await openCall(window, fetch)
@@ -76,8 +141,35 @@ test('preserves ordinary pauses and resumes listening after a transcription erro
   }
 })
 
+test('Nora acknowledges a request before dispatching it', async () => {
+  const { window } = noraPage()
+  let heard
+  const fetch = vi.fn(async path => {
+    if (path === transcribe) return response({ text: 'Open another session to check the build.' })
+    if (path === threads) return response({ id: 'worker-id', turn: 'worker-turn' })
+    if (path === speak) return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, playback, status } = await openCall(window, fetch, { onAcknowledgement: done => { heard = done } })
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(heard).toBeTypeOf('function'))
+    expect(status()).toBe('Got it.')
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe])
+    heard()
+    await vi.waitFor(() => expect(playback.start).toHaveBeenCalledOnce())
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe, threads, speak])
+    expect(JSON.parse(fetch.mock.calls[1][1].body).worker).toBe(true)
+    expect(byId('call-reply').textContent).toBe('Nora: I started a separate Codex session.')
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
 test('shows microphone activity only while listening with the microphone on', async () => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const { window } = noraPage()
   const fetch = vi.fn(async () => response({ text: '' }))
   try {
     const { byId, feed } = await openCall(window, fetch)
@@ -105,11 +197,10 @@ test('shows microphone activity only while listening with the microphone on', as
   }
 })
 
-test('rejoins the stored Nora conversation and recovers after it is deleted', async () => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/' })
+test('migrates the tab-only Nora conversation and recovers after it is deleted', async () => {
+  const { window } = noraPage()
   const id = '01a28e33-ace4-7292-9376-84c39e850a5a'
-  const key = 'agenthop.nora.thread'
-  window.sessionStorage.setItem(key, id)
+  window.sessionStorage.setItem(threadKey, id)
   const fetch = vi.fn(async path => {
     if (path === transcribe) return response({ text: 'Hello Nora.' })
     if (path === threads + '/' + id + '/send') return response({ detail: 'Conversation not found.' }, 404)
@@ -118,15 +209,18 @@ test('rejoins the stored Nora conversation and recovers after it is deleted', as
   })
   try {
     const { byId, feed, status } = await openCall(window, fetch)
+    expect(status()).toBe('Resumed. Listening…')
     expect(byId('call-chat').getAttribute('href')).toBe('/agenthop/chat#' + id)
+    expect(window.localStorage.getItem(threadKey)).toBe(id)
+    expect(window.sessionStorage.getItem(threadKey)).toBeNull()
     feed(8, 2000)
     feed(45, 0)
     await vi.waitFor(() => expect(status()).toContain('Speak again to start fresh.'))
-    expect(window.sessionStorage.getItem(key)).toBeNull()
+    expect(window.localStorage.getItem(threadKey)).toBeNull()
     expect(byId('call-chat').hidden).toBe(true)
     feed(8, 2000)
     feed(45, 0)
-    await vi.waitFor(() => expect(window.sessionStorage.getItem(key)).toBe('new-nora-thread'))
+    await vi.waitFor(() => expect(window.localStorage.getItem(threadKey)).toBe('new-nora-thread'))
     expect(fetch.mock.calls.map(([path]) => path).slice(0, 4)).toEqual([
       transcribe, threads + '/' + id + '/send', transcribe, threads,
     ])
@@ -136,8 +230,140 @@ test('rejoins the stored Nora conversation and recovers after it is deleted', as
   }
 })
 
+test('a fresh tab sends the first follow-up to the saved call chat', async () => {
+  const { window } = noraPage()
+  const id = '01a28e33-ace4-7292-9376-84c39e850a5a'
+  const sent = []
+  window.localStorage.setItem(threadKey, id)
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: 'Continue our last task.' })
+    if (options.method === 'POST') sent.push({ path, text: JSON.parse(options.body).text })
+    return response({ state: 'active', flags: [], items: [] })
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    expect(window.sessionStorage.getItem(threadKey)).toBeNull()
+    expect(status()).toBe('Resumed. Listening…')
+    expect(byId('call-chat').getAttribute('href')).toBe('/agenthop/chat#' + id)
+    expect(fetch).not.toHaveBeenCalled()
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(sent).toEqual([{ path: threads + '/' + id + '/send', text: 'Continue our last task.' }]))
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
+test('captures and sends a follow-up while the first turn is still active', async () => {
+  const { window } = noraPage()
+  const sent = []
+  let transcriptions = 0
+  let complete = false
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: ['Check the build.', 'By the way, check the tests too.'][transcriptions++] })
+    if (options.method === 'POST' && path.startsWith(threads)) {
+      sent.push({ path, ...JSON.parse(options.body) })
+      return response({ id: 'existing-call', turn: 'same-turn' })
+    }
+    if (path === threads + '/existing-call') return response({ state: 'active', flags: [], items: [
+      ...sent.map(item => ({ kind: 'userMessage', text: item.text, client_id: item.requestId })),
+      ...(complete ? [{ kind: 'agentMessage', text: 'I checked both.', phase: 'final_answer' }] : [
+        { kind: 'agentMessage', text: 'I found the build log.' },
+        { kind: 'commandExecution', status: 'inProgress' },
+      ]),
+    ] })
+    if (path === speak) return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, playback, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toBe('Working…'))
+    await vi.waitFor(() => expect(byId('call-progress').textContent).toBe('I found the build log.\nRunning a command…'))
+    expect(byId('call-mic-status').textContent).toBe('Mic on')
+    feed(8, 2000)
+    expect(Number(byId('call-meter').style.getPropertyValue('--mic-level'))).toBeGreaterThan(0)
+    feed(45, 0)
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1]).toMatchObject({ path: threads + '/existing-call/send', text: 'By the way, check the tests too.', voice: true })
+    complete = true
+    await vi.waitFor(() => expect(status()).toBe('Speaking…'), { timeout: 2000 })
+    expect(byId('call-reply').textContent).toBe('Nora: I checked both.')
+    feed(8, 2000)
+    expect(playback.stop).toHaveBeenCalledOnce()
+    expect(status()).toBe('Listening…')
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
+test('opens explicitly separate work even while the Nora send is awaiting a receipt', async () => {
+  const { window } = noraPage()
+  const id = '01a28e33-ace4-7292-9376-84c39e850a5a'
+  window.localStorage.setItem(threadKey, id)
+  const transcripts = ['What changed?', 'By the way, open another session to check the build.']
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: transcripts.shift() })
+    if (path === threads + '/' + id + '/send') {
+      return new Promise(resolve => options.signal.addEventListener('abort', () => resolve(response({}, 503)), { once: true }))
+    }
+    if (path === threads) return response({ id: 'worker-id', turn: 'worker-turn' })
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toBe('Sending to Nora…'))
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(byId('call-handoffs').textContent).toBe('Started · check the build.'))
+    const launches = fetch.mock.calls.filter(([path]) => path === threads)
+    expect(launches).toHaveLength(1)
+    expect(JSON.parse(launches[0][1].body).text).toContain('check the build.')
+    expect(byId('call-handoffs').querySelector('a').getAttribute('href')).toBe('/agenthop/?session=worker-id')
+    expect(window.localStorage.getItem(threadKey)).toBe(id)
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
+test('a stalled send releases the call for another question', async () => {
+  const { window } = noraPage()
+  const timeout = window.setTimeout.bind(window)
+  window.setTimeout = (callback, delay) => timeout(callback, delay === 12_000 ? 50 : delay)
+  const transcripts = ['What changed?', 'Nora.']
+  let sendSignal
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: transcripts.shift() })
+    if (path === threads) {
+      sendSignal = options.signal
+      return new Promise(() => {})
+    }
+    if (path === speak) return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toContain('Delivery timed out.'))
+    expect(sendSignal.aborted).toBe(true)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(byId('call-reply').textContent).toBe('Nora: I’m here. Go ahead.'))
+    byId('call-toggle').click()
+  } finally {
+    window.close()
+  }
+})
+
 test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same call', async phase => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const { window } = noraPage()
   const messages = []
   let sent
   let replyAudioSignal
@@ -176,7 +402,7 @@ test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same ca
     expect(interrupt.hidden).toBe(false)
     interrupt.focus()
     interrupt.click()
-    expect(replyAudioSignal.aborted).toBe(true)
+    if (phase === 'preparing') expect(replyAudioSignal.aborted).toBe(true)
     expect(playback.stop).toHaveBeenCalledTimes(phase === 'playing' ? 1 : 0)
     expect(window.document.activeElement).toBe(byId('call-mute'))
     expect(interrupt.hidden).toBe(true)
@@ -191,7 +417,7 @@ test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same ca
 })
 
 test('starts a long reply from the first chunk and prefetches only one part', async () => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const { window } = noraPage()
   const answer = [
     'Yes.',
     'The changes are ready for a wider test.',
@@ -247,7 +473,7 @@ test.each([
   'https://example.test/guide',
   '```sh\nexample. Test.\n```',
 ])('keeps rich reply formatting together for server cleanup', markup => {
-  const { window } = new JSDOM(board, { runScripts: 'outside-only' })
+  const { window } = noraPage()
   try {
     window.eval(call)
     const answer = 'The changes are ready for a wider test. ' + markup

@@ -384,14 +384,16 @@ def submission_receipt(thread_id, request_id, *, action, receipt=None):
             PRIMARY KEY (thread, request)
         )""")
         key = (thread_id, request_id)
-        if action == "begin":
-            conn.execute("DELETE FROM submission WHERE put_at < unixepoch() - 604800")
+        if action in {"begin", "lookup"}:
+            if action == "begin":
+                conn.execute("DELETE FROM submission WHERE put_at < unixepoch() - 604800")
             row = conn.execute("SELECT receipt FROM submission WHERE thread=? AND request=?", key).fetchone()
             if row:
                 if row[0] is None:
                     raise ChatError("Codex did not confirm delivery. Check the conversation before sending again.", 503)
                 return json.loads(row[0])
-            conn.execute("INSERT INTO submission VALUES (?, ?, unixepoch(), NULL)", key)
+            if action == "begin":
+                conn.execute("INSERT INTO submission VALUES (?, ?, unixepoch(), NULL)", key)
         elif action == "confirmed":
             conn.execute("UPDATE submission SET receipt=? WHERE thread=? AND request=?", (json.dumps(receipt), *key))
         elif action == "rejected":
@@ -452,6 +454,8 @@ def display_item(entry):
         result.update(text=text_input(item["content"]) or "[Attachment]", client_id=item.get("clientId"))
     elif kind in {"agentMessage", "plan"}:
         result["text"] = item.get("text", "")
+        if kind == "agentMessage":
+            result["phase"] = item.get("phase")
     elif kind == "commandExecution":
         result.update(text=item.get("command", ""), status=item.get("status"),
                       output=(item.get("aggregatedOutput") or "")[-12000:], exit_code=item.get("exitCode"))
