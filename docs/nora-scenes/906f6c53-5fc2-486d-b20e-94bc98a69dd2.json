@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "shapes": [
+    {
+      "type": "ellipse",
+      "x": 240,
+      "y": 283,
+      "w": 194,
+      "h": 16,
+      "angle": 0,
+      "color": "#c6c1af"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 209,
+      "y": 263,
+      "w": 48,
+      "h": 30,
+      "angle": 0,
+      "color": "#6ea69d"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 271,
+      "y": 263,
+      "w": 48,
+      "h": 30,
+      "angle": 0,
+      "color": "#6ea69d"
+    },
+    {
+      "type": "ellipse",
+      "x": 175,
+      "y": 220,
+      "w": 38,
+      "h": 53,
+      "angle": 34,
+      "color": "#8fc5b7"
+    },
+    {
+      "type": "ellipse",
+      "x": 305,
+      "y": 220,
+      "w": 38,
+      "h": 53,
+      "angle": -34,
+      "color": "#8fc5b7"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 240,
+      "y": 216,
+      "w": 118,
+      "h": 78,
+      "angle": 0,
+      "color": "#a2d4c3"
+    },
+    {
+      "type": "heart",
+      "x": 240,
+      "y": 225,
+      "w": 25,
+      "h": 24,
+      "angle": 0,
+      "color": "#e68c99"
+    },
+    {
+      "type": "line",
+      "x": 253,
+      "y": 79,
+      "w": 34,
+      "h": 8,
+      "angle": -74,
+      "color": "#6ea69d"
+    },
+    {
+      "type": "circle",
+      "x": 258,
+      "y": 59,
+      "w": 24,
+      "h": 24,
+      "angle": 0,
+      "color": "#f4af9d"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 151,
+      "y": 144,
+      "w": 36,
+      "h": 55,
+      "angle": -12,
+      "color": "#eea797"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 329,
+      "y": 144,
+      "w": 36,
+      "h": 55,
+      "angle": 12,
+      "color": "#eea797"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 240,
+      "y": 143,
+      "w": 177,
+      "h": 106,
+      "angle": 0,
+      "color": "#bfebd6"
+    },
+    {
+      "type": "rounded rectangle",
+      "x": 240,
+      "y": 143,
+      "w": 155,
+      "h": 83,
+      "angle": 0,
+      "color": "#223b42"
+    },
+    {
+      "type": "ellipse",
+      "x": 214,
+      "y": 136,
+      "w": 18,
+      "h": 24,
+      "angle": 0,
+      "color": "#bcf0da"
+    },
+    {
+      "type": "ellipse",
+      "x": 266,
+      "y": 136,
+      "w": 18,
+      "h": 24,
+      "angle": 0,
+      "color": "#bcf0da"
+    },
+    {
+      "type": "ellipse",
+      "x": 197,
+      "y": 157,
+      "w": 18,
+      "h": 7,
+      "angle": 0,
+      "color": "#eca79e"
+    },
+    {
+      "type": "ellipse",
+      "x": 283,
+      "y": 157,
+      "w": 18,
+      "h": 7,
+      "angle": 0,
+      "color": "#eca79e"
+    },
+    {
+      "type": "heart",
+      "x": 240,
+      "y": 159,
+      "w": 15,
+      "h": 12,
+      "angle": 0,
+      "color": "#bcf0da"
+    },
+    {
+      "type": "star",
+      "x": 118,
+      "y": 95,
+      "w": 21,
+      "h": 21,
+      "angle": 0,
+      "color": "#dfa86c"
+    },
+    {
+      "type": "star",
+      "x": 358,
+      "y": 103,
+      "w": 26,
+      "h": 26,
+      "angle": 0,
+      "color": "#dfa86c"
+    }
+  ]
+}
