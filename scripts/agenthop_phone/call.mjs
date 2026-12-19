@@ -14,8 +14,11 @@ const sessionMessage = document.getElementById('call-sessions-message');
 const sessionCounts = document.getElementById('call-session-counts');
 const sessionStatuses = {running: 'Running', waiting: 'Waiting', open: 'Open', error: 'Error', unlinked: 'Unlinked'};
 const threads = '/agenthop/chat/api/threads';
+const workReports = '/agenthop/chat/api/nora-work';
 const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. When I give you a clear new, independent work request, start a separate Codex session with the task and return to the call as soon as the handoff is confirmed. Treat discussion and follow-ups as part of this call. Send to or stop an existing session only when I ask. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
 const threadKey = 'agenthop.nora.thread';
+const workKey = 'agenthop.nora.work';
+const workPollInterval = 1500;
 const pauseFrames = 45;
 const trailingFrames = 10;
 const voiceThreshold = 32768 * .012;
@@ -24,6 +27,8 @@ const pausedAudio = 'Browser audio is paused. Restart the call to try again.';
 let call;
 let noraThread;
 let micLevel = 0;
+let workScope;
+let lastReport = 0;
 
 function restoreThread() {
   let previous;
@@ -61,6 +66,33 @@ function rememberThread(id) {
   showThread(id);
 }
 
+function saveReportCursor() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      window[storage].setItem(workKey, workScope + ':' + lastReport);
+      return;
+    } catch { /* Keep the cursor in memory when storage is blocked. */ }
+  }
+}
+
+function restoreReports() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      const [scope, cursor] = (window[storage].getItem(workKey) || '').split(':');
+      if (!scope) continue;
+      if (!workScope || scope === workScope) {
+        workScope = scope;
+        lastReport = Math.max(lastReport, Number(cursor) || 0);
+      }
+      break;
+    } catch { /* Storage may be blocked. */ }
+  }
+  if (!workScope) {
+    workScope = crypto.randomUUID();
+    saveReportCursor();
+  }
+}
+
 function showLevel(level) {
   if (level === micLevel) return;
   micLevel = level;
@@ -94,6 +126,7 @@ function finish(message = 'Call ended.') {
   const current = call;
   call = undefined;
   current.abort.abort();
+  clearTimeout(current.workPoll);
   if (current.sessionLookup) sessionView.hidden = true;
   stopSpeaking(current);
   current.mic?.disconnect();
@@ -264,13 +297,13 @@ async function playSpeech(current, speech, buffer) {
   });
 }
 
-async function speak(current, text) {
+async function speak(current, text, {workUpdate = false} = {}) {
   stopSpeaking(current);
   const speech = {abort: new AbortController()};
   current.speech = speech;
-  show(reply, 'Nora: ' + text);
+  if (!workUpdate) show(reply, 'Nora: ' + text);
   interrupt.hidden = false;
-  const chunks = speechChunks(text);
+  const chunks = workUpdate ? [text] : speechChunks(text);
   let message = 'Listening…';
   try {
     let prepared = prepareSpeech(current, speech, chunks[0]);
@@ -282,14 +315,20 @@ async function speak(current, text) {
       if (index + 1 < chunks.length) prepared = prepareSpeech(current, speech, chunks[index + 1]);
       await playing;
       if (current.speech !== speech) return;
+      if (!workUpdate && index + 1 < chunks.length) {
+        await deliverWorkReport(current, speech);
+        if (current.speech !== speech) return;
+      }
     }
   } catch (error) {
-    message = (error.message || 'Voice playback unavailable.') + ' Reply shown below.';
+    message = (error.message || 'Voice playback unavailable.') +
+      (workUpdate ? ' Update shown below.' : ' Reply shown below.');
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
   if (current.latest && message === 'Listening…') showState('thinking', 'Working…');
   else listen(current, message);
+  if (!workUpdate) void deliverWorkReport(current).catch(() => {});
 }
 
 async function waitForReply(current, requestId, sentText) {
@@ -482,18 +521,19 @@ function separateTask(text) {
 
 function postVoice(current, path, text, requestId, worker = false) {
   return request(current, path, {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope},
     body: JSON.stringify({text, requestId, voice: true, ...(worker ? {worker} : {})}),
   });
 }
 
 async function startSeparateWork(current, task, captureId) {
+  current.launches++;
   const item = document.createElement('li');
   item.textContent = 'Starting a separate session…';
   handoffs.hidden = false;
   handoffs.prepend(item);
   try {
-    const result = await postVoice(current, threads, 'Work on this request here as a separate task.\n\n' + task,
+    const result = await postVoice(current, threads, task,
       crypto.randomUUID(), true);
     if (call !== current) return;
     if (!result.id) {
@@ -512,6 +552,83 @@ async function startSeparateWork(current, task, captureId) {
     if (call !== current) return;
     item.textContent = 'Session start could not be confirmed. ' + error.message;
     announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId);
+  } finally {
+    current.launches--;
+  }
+}
+
+function canPresentReport(current, speech) {
+  return call === current && current.mic && !current.pending && !current.voiced &&
+    !current.latest && !current.launches && !current.sessionLookup && (current.speech || undefined) === speech;
+}
+
+function writeWorkReport({id, thread, text, label}) {
+  if (handoffs.querySelector(`[data-work-report="${id}"]`)) return;
+  const item = document.createElement('li');
+  item.dataset.workReport = id;
+  const link = document.createElement('a');
+  link.href = '/agenthop/?session=' + encodeURIComponent(thread);
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = label;
+  item.append(link, ' · ' + text);
+  handoffs.prepend(item);
+  handoffs.hidden = false;
+}
+
+async function deliverWorkReport(current, speech) {
+  if (!current.workReports?.length || !canPresentReport(current, speech)) return;
+  const present = async () => {
+    if (!canPresentReport(current, speech)) return;
+    restoreReports();
+    const headers = {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope};
+    for (const report of current.workReports) {
+      const {id, label, status, text} = report;
+      const isNew = id > lastReport;
+      if (isNew) {
+        writeWorkReport(report);
+        const spoken = status === 'completed' ? 'Codex update. ' + text : `${label}. ${text}`;
+        if (speech) {
+          try {
+            const audio = await prepareSpeech(current, speech, spoken).audio;
+            if (current.speech === speech) await playSpeech(current, speech, audio);
+          } catch {
+            // The linked result is already visible if playback fails.
+          }
+        } else {
+          await speak(current, spoken, {workUpdate: true});
+        }
+        // A closed call leaves the report pending for the next call.
+        if (call !== current) return;
+        lastReport = id;
+        saveReportCursor();
+      }
+      void request(current, workReports, {method: 'POST', headers, body: JSON.stringify({id})}).catch(() => {});
+      current.workReports = current.workReports.filter(update => update.id !== id);
+      if (isNew) break;
+    }
+  };
+  if (navigator.locks) {
+    await navigator.locks.request(workKey, {ifAvailable: true}, lock => lock && present());
+  } else {
+    await present();
+  }
+}
+
+async function watchWork(current) {
+  if (call !== current || current.workPolling) return;
+  clearTimeout(current.workPoll);
+  current.workPolling = true;
+  try {
+    const headers = {'X-AgentHop-Nora': workScope};
+    const {reports} = await request(current, workReports, {headers});
+    current.workReports = reports;
+    void deliverWorkReport(current).catch(() => {});
+  } catch {
+    // Retry independently of capture and playback.
+  } finally {
+    current.workPolling = false;
+    if (call === current) current.workPoll = setTimeout(() => void watchWork(current), workPollInterval);
   }
 }
 
@@ -622,9 +739,11 @@ async function start() {
     return;
   }
   noraThread = restoreThread();
+  restoreReports();
   const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0,
-    transcriptions: Promise.resolve(), pending: 0};
+    transcriptions: Promise.resolve(), pending: 0, launches: 0, voiced: 0};
   call = current;
+  current.workPoll = setTimeout(() => void watchWork(current), workPollInterval);
   toggle.textContent = 'End call';
   toggle.setAttribute('data-active', '');
   mute.textContent = 'Mute mic';
@@ -675,6 +794,9 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
   const syncPuppetVisibility = () => panel.toggleAttribute('data-puppet-paused', document.hidden);
   syncPuppetVisibility();
   document.addEventListener('visibilitychange', syncPuppetVisibility);
+  document.addEventListener('visibilitychange', () => {
+    if (call && !document.hidden) void watchWork(call);
+  });
   if ('IntersectionObserver' in window) {
     const avatar = panel.querySelector('.call-avatar');
     new IntersectionObserver(([entry]) => {

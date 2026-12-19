@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 import codex_chat as engine
+import nora_work
 from prompt_refinement import ACKNOWLEDGMENT
 
 
@@ -101,6 +102,10 @@ def queue_db():
         thread TEXT NOT NULL, request TEXT NOT NULL, text TEXT, finished_at INTEGER,
         UNIQUE (thread, request)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS nora_queue (
+        thread TEXT NOT NULL, request TEXT NOT NULL, scope TEXT NOT NULL,
+        PRIMARY KEY (thread, request)
+    )""")
     return db
 
 
@@ -163,9 +168,9 @@ class SessionControl:
             options.update(dynamicTools=TOOLS, developerInstructions=INSTRUCTIONS, model=engine.MASTERVIEW_MODEL)
         return (await client.request("thread/start", **options))["thread"]
 
-    async def submit(self, thread_id, message, request_id, *, voice=False, worker=False):
+    async def submit(self, thread_id, message, request_id, *, voice=False, worker=False, nora_scope=None):
         key = (thread_id, request_id)
-        submission = self.submissions.setdefault(key, engine.PromptSubmission(voice=voice))
+        submission = self.submissions.setdefault(key, engine.PromptSubmission(voice=voice, nora_scope=nora_scope))
         if submission.result is None and not submission.cancelled:
             operation = self.send(thread_id, message, request_id, submission) if thread_id else (
                 self.start(message, request_id, submission, worker=worker))
@@ -227,11 +232,12 @@ class SessionControl:
         await engine.chat.stop(thread_id)
         return {"ok": True}
 
-    async def start(self, message, request_id, submission=None, *, worker=False):
+    async def start(self, message, request_id, submission=None, *, worker=False, directory=None):
         if request_id in self.starting:
             return await asyncio.shield(self.starting[request_id][0])
         accepted = self.acceptance()
-        task = asyncio.create_task(self.run(None, message, request_id, accepted, submission=submission, worker=worker))
+        task = asyncio.create_task(self.run(None, message, request_id, accepted, submission=submission,
+                                            worker=worker, directory=directory))
         self.starting[request_id] = (accepted, task)
         return await asyncio.shield(accepted)
 
@@ -261,7 +267,8 @@ class SessionControl:
                 if pending_id != request_id:
                     if submission:
                         submission.dispatch()
-                    return self.enqueue(thread_id, message, request_id)
+                    return self.enqueue(thread_id, message, request_id,
+                                        nora_scope=submission.nora_scope if submission else None)
             else:
                 self.errors.pop(thread_id, None)
                 self.unverified_turns.pop(thread_id, None)
@@ -316,7 +323,7 @@ class SessionControl:
         return [{"id": request, "text": text} for request, text in rows]
 
     @staticmethod
-    def enqueue(thread_id, message, request_id, *, first=False):
+    def enqueue(thread_id, message, request_id, *, first=False, nora_scope=None):
         with closing(queue_db()) as db, db:
             if first:
                 # Later HTTP requests can queue while the first request checks Codex status.
@@ -326,14 +333,22 @@ class SessionControl:
             else:
                 db.execute("INSERT INTO message (thread, request, text) VALUES (?, ?, ?)",
                            (thread_id, request_id, message))
+            if nora_scope:
+                db.execute("INSERT INTO nora_queue VALUES (?, ?, ?)", (thread_id, request_id, nora_scope))
         return {"queued": request_id}
 
     def advance(self, thread_id):
         if thread_id in self.jobs:
             return
-        pending = self.pending(thread_id)
+        with closing(queue_db()) as db:
+            pending = db.execute("""SELECT message.request, message.text, nora_queue.scope FROM message
+                LEFT JOIN nora_queue USING (thread, request)
+                WHERE message.thread=? AND message.text IS NOT NULL ORDER BY message.rowid LIMIT 1""",
+                                 (thread_id,)).fetchone()
         if pending:
-            self.launch(thread_id, pending[0]["text"], pending[0]["id"], queued=True)
+            request_id, message, nora_scope = pending
+            submission = engine.PromptSubmission(voice=True, nora_scope=nora_scope) if nora_scope else None
+            self.launch(thread_id, message, request_id, queued=True, submission=submission)
 
     def recover(self):
         with closing(queue_db()) as db:
@@ -362,8 +377,11 @@ class SessionControl:
         future.add_done_callback(lambda result: result.exception() if not result.cancelled() else None)
         return future
 
-    async def run(self, thread_id, message, request_id, accepted, *, queued=False, submission=None, worker=False):
+    async def run(self, thread_id, message, request_id, accepted, *, queued=False, submission=None,
+                  worker=False, directory=None):
         submission = submission or engine.PromptSubmission()
+        nora_scope = submission.nora_scope
+        tracked = (nora_scope, request_id) if nora_scope and worker else None
         creating = thread_id is None
         receipt_key = ("new-worker" if worker else "new-controller") if creating else thread_id
         try:
@@ -384,7 +402,8 @@ class SessionControl:
                             break
                         if not queued:
                             submission.dispatch()
-                            accepted.set_result(self.enqueue(thread_id, message, request_id, first=True))
+                            accepted.set_result(self.enqueue(thread_id, message, request_id, first=True,
+                                                             nora_scope=nora_scope))
                             return
                         await asyncio.sleep(1)
                 existing = await asyncio.to_thread(engine.submission_receipt, receipt_key, request_id, action="begin")
@@ -401,7 +420,7 @@ class SessionControl:
                         else:
                             prepared, status = await submission.prepare(engine.refinement.refine, message, list, daemon.home)
                         submission.check()
-                        thread_id = (await self.open_thread(client, engine.HOME, not worker))["id"]
+                        thread_id = (await self.open_thread(client, directory or engine.HOME, not worker))["id"]
                         if not worker:
                             self.new_threads.add(thread_id)
                         self.jobs[thread_id] = (request_id, accepted, asyncio.current_task())
@@ -419,7 +438,12 @@ class SessionControl:
                         if not submission.voice:
                             prepared = await submission.prepare(engine.prepare_message, thread_id, request_id, message, daemon.home)
                     turn_options = {} if worker else {"model": engine.MASTERVIEW_MODEL, "effort": engine.MASTERVIEW_EFFORT}
-                    if submission.voice and not worker:
+                    if tracked:
+                        await asyncio.to_thread(nora_work.register, *tracked, thread_id, message)
+                        turn_options["additionalContext"] = {
+                            "agenthop-nora-work": {"kind": "application", "value": nora_work.WORKER_CONTEXT},
+                        }
+                    elif submission.voice and not worker:
                         turn_options["additionalContext"] = {
                             "agenthop-nora": {"kind": "application", "value": NORA_CALL},
                         }
@@ -434,15 +458,20 @@ class SessionControl:
                                                   **turn_options)
                 except (engine.PromptCancelled, engine.RpcError):
                     await asyncio.to_thread(engine.submission_receipt, receipt_key, request_id, action="rejected")
+                    if tracked:
+                        await asyncio.to_thread(nora_work.reject, *tracked)
                     raise
                 turn_id = result["turn"]["id"]
                 self.refining.pop(thread_id, None)
                 receipt = {"id": thread_id, "turn": turn_id}
                 await asyncio.to_thread(engine.submission_receipt, receipt_key, request_id, action="confirmed", receipt=receipt)
+                if tracked:
+                    await asyncio.to_thread(nora_work.observe, *tracked, turn_id, "inProgress")
                 accepted.set_result(receipt)
                 if queued:
                     self.finish_queued(thread_id, request_id)
-                reply = await self.follow(client, thread_id, turn_id)
+                options = {"nora_scope": nora_scope, "tracked": tracked} if nora_scope else {}
+                reply = await self.follow(client, thread_id, turn_id, **options)
                 if not submission.voice and needs_recovery(prepared, reply):
                     await self.recover_offer(client, thread_id, turn_id, turn_options)
         except (engine.ChatError, engine.RpcError, *engine.IO_ERRORS, sqlite3.Error) as error:
@@ -497,10 +526,12 @@ class SessionControl:
         with closing(queue_db()) as db, db:
             db.execute("UPDATE message SET text=NULL, finished_at=unixepoch() WHERE thread=? AND request=?",
                        (thread_id, request_id))
+            db.execute("DELETE FROM nora_queue WHERE thread=? AND request=?", (thread_id, request_id))
 
-    async def follow(self, client, thread_id, turn_id):
+    async def follow(self, client, thread_id, turn_id, *, nora_scope=None, tracked=None):
         used_tool = False
         reply = ""
+        final = ""
         while True:
             event = client.notifications.popleft() if client.notifications else json.loads(await client.socket.recv())
             params = event.get("params") or {}
@@ -511,12 +542,18 @@ class SessionControl:
                 item = params["item"]
                 if item["type"] == "agentMessage":
                     reply = item.get("text", "").strip()
+                    if item.get("phase") == "final_answer":
+                        final = reply
                 elif item["type"] not in TEXT_ITEMS:
                     used_tool = True
             if method == "item/started" and params.get("turnId") == turn_id and params["item"]["type"] not in TEXT_ITEMS:
                 used_tool = True
             if method == "turn/completed" and params.get("turn", {}).get("id") == turn_id:
                 turn = params["turn"]
+                if tracked and turn.get("status") in nora_work.TERMINAL:
+                    final = final or nora_work.final_text(turn.get("items") or [])
+                    if turn["status"] != "completed" or final:
+                        await asyncio.to_thread(nora_work.observe, *tracked, turn_id, turn["status"], final)
                 if turn.get("status") == "failed":
                     self.errors[thread_id] = (turn.get("error") or {}).get("message", "Codex did not complete the turn.")[:350]
                 elif turn.get("status") == "completed":
@@ -531,7 +568,8 @@ class SessionControl:
                 continue
             used_tool = True
             try:
-                value = await self.call(thread_id, params["tool"], params.get("arguments"))
+                options = {"nora_scope": nora_scope} if nora_scope and not tracked else {}
+                value = await self.call(thread_id, params["tool"], params.get("arguments"), **options)
                 success = True
             except (engine.ChatError, engine.RpcError, *engine.IO_ERRORS, sqlite3.Error) as error:
                 value = {"error": str(error)[:350] or "The session is unavailable."}
@@ -539,7 +577,7 @@ class SessionControl:
             await client.socket.send(json.dumps({"id": event["id"], "result": {"success": success,
                 "contentItems": [{"type": "inputText", "text": json.dumps(value, ensure_ascii=False)}]}}))
 
-    async def call(self, owner, name, args):
+    async def call(self, owner, name, args, *, nora_scope=None):
         if not isinstance(args, dict):
             raise engine.ChatError("Invalid session tool arguments.")
         if name == "agenthop_list_sessions":
@@ -556,6 +594,13 @@ class SessionControl:
             message = args.get("message")
             if message is not None:
                 self.validate_message(message)
+            if nora_scope and message:
+                directory = Path(cwd).expanduser() if cwd else engine.HOME
+                if not directory.is_absolute() or not directory.is_dir():
+                    raise engine.ChatError("Choose an existing absolute working directory.", 400)
+                submission = engine.PromptSubmission(voice=True, nora_scope=nora_scope)
+                receipt = await self.start(message, str(uuid.uuid4()), submission, worker=True, directory=directory)
+                return {"cwd": str(directory), **receipt}
             new = await self.create(cwd)
             if message:
                 new.update(await engine.chat.send(new["id"], message, str(uuid.uuid4())))
