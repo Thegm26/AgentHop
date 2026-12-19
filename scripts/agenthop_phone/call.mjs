@@ -19,6 +19,8 @@ const threadKey = 'agenthop.nora.thread';
 const pauseFrames = 45;
 const trailingFrames = 10;
 const voiceThreshold = 32768 * .012;
+const minVoiceFrames = 8;
+const pausedAudio = 'Browser audio is paused. Restart the call to try again.';
 let call;
 let noraThread;
 let micLevel = 0;
@@ -203,33 +205,62 @@ function prepareSpeech(current, speech, text) {
       signal,
       cache: 'no-store',
     });
-    if (!response.ok) throw new Error('Speech generation failed.');
-    return current.audio.decodeAudioData(await response.arrayBuffer());
+    if (!response.ok) {
+      const {detail} = await response.json().catch(() => ({}));
+      throw new Error(detail || 'Could not generate Nora’s audio.');
+    }
+    const bytes = await response.arrayBuffer();
+    try {
+      return await current.audio.decodeAudioData(bytes);
+    } catch {
+      throw new Error('The browser couldn’t decode Nora’s audio.');
+    }
   });
   const settle = () => { prepared.ready = true; };
   prepared.audio.then(settle, settle);
   return prepared;
 }
 
-function playSpeech(current, speech, audio) {
-  return new Promise(resolve => {
-    const signal = speech.abort.signal;
-    const playback = current.audio.createBufferSource();
-    playback.buffer = audio;
-    playback.connect(current.audio.destination);
-    const done = () => {
+async function playSpeech(current, speech, buffer) {
+  const {audio} = current;
+  const {signal} = speech.abort;
+  if (audio.state !== 'running') {
+    try {
+      await bounded(signal, 3_000, pausedAudio, () => audio.resume());
+    } catch {
+      throw new Error(pausedAudio);
+    }
+    if (audio.state !== 'running') throw new Error(pausedAudio);
+  }
+  if (signal.aborted) return;
+  return new Promise((resolve, reject) => {
+    const playback = audio.createBufferSource();
+    const done = error => {
       signal.removeEventListener('abort', stop);
-      playback.disconnect();
-      resolve();
-    };
-    const stop = () => {
+      audio.removeEventListener('statechange', checkAudio);
       playback.onended = null;
-      playback.stop();
-      done();
+      playback.disconnect();
+      if (error) reject(error);
+      else resolve();
     };
-    playback.onended = done;
-    playback.start();
-    signal.addEventListener('abort', stop, {once: true});
+    const stop = error => {
+      playback.stop();
+      done(error instanceof Error ? error : undefined);
+    };
+    const checkAudio = () => {
+      if (audio.state !== 'running') stop(new Error(pausedAudio));
+    };
+    try {
+      playback.buffer = buffer;
+      playback.connect(audio.destination);
+      playback.onended = () => done();
+      playback.start();
+      signal.addEventListener('abort', stop, {once: true});
+      audio.addEventListener('statechange', checkAudio);
+      showState('speaking', 'Speaking…');
+    } catch {
+      done(new Error('The browser couldn’t play Nora’s audio.'));
+    }
   });
 }
 
@@ -247,14 +278,13 @@ async function speak(current, text) {
       if (!prepared.ready) showState('thinking', index ? 'Preparing the next part…' : 'Preparing spoken reply…');
       const audio = await prepared.audio;
       if (current.speech !== speech) return;
-      showState('speaking', 'Speaking…');
       const playing = playSpeech(current, speech, audio);
       if (index + 1 < chunks.length) prepared = prepareSpeech(current, speech, chunks[index + 1]);
       await playing;
       if (current.speech !== speech) return;
     }
-  } catch {
-    message = 'Voice playback unavailable. Reply shown below.';
+  } catch (error) {
+    message = (error.message || 'Voice playback unavailable.') + ' Reply shown below.';
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
@@ -498,7 +528,7 @@ async function playReply(current, requestId, sentText, captureId) {
     current.latest = null;
     show(progress, '');
     if (captureId !== current.captureId) return;
-    if (current.pending || current.voiced) {
+    if (current.pending || current.voiced >= minVoiceFrames) {
       show(reply, 'Nora: ' + answer);
       if (!current.pending) listen(current);
     } else {
@@ -562,7 +592,7 @@ function onFrame(current, frame) {
   if (rms > voiceThreshold) {
     current.voiced++;
     current.quiet = 0;
-    if (current.voiced >= 8 && current.speech) {
+    if (current.voiced >= minVoiceFrames && current.speech) {
       stopSpeaking(current);
       listen(current);
     }
@@ -572,7 +602,7 @@ function onFrame(current, frame) {
     current.frames.shift();
   }
   if (current.quiet < pauseFrames && current.frames.length < current.maxFrames) return;
-  if (current.voiced >= 8) captureSpeech(current);
+  if (current.voiced >= minVoiceFrames) captureSpeech(current);
   else resetSpeech(current);
 }
 

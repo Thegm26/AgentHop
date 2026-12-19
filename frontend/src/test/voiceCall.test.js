@@ -17,13 +17,20 @@ function noraPage() {
 async function openCall(window, fetch) {
   const { document } = window
   const playback = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() }
+  let audio
   const track = { addEventListener: vi.fn(), stop: vi.fn() }
   let microphone
   window.fetch = fetch
-  window.AudioContext = class {
+  window.AudioContext = class extends window.EventTarget {
+    constructor() {
+      super()
+      audio = this
+    }
     sampleRate = 48000
+    state = 'suspended'
+    destination = {}
     audioWorklet = { addModule: async () => {} }
-    resume = async () => {}
+    resume = vi.fn(async () => { this.state = 'running' })
     close = async () => {}
     decodeAudioData = async () => ({})
     createMediaStreamSource = () => ({ connect: vi.fn() })
@@ -67,7 +74,7 @@ async function openCall(window, fetch) {
     for (let frame = 0; frame < count; frame++) microphone.onmessage({ data })
   }
 
-  return { byId, feed, playback, status }
+  return { audio, byId, feed, playback, status }
 }
 
 function response(body, status = 200) {
@@ -355,6 +362,83 @@ test('a stalled send releases the call for another question', async () => {
     window.close()
   }
 })
+
+test.each([
+  'mic noise', 'barge-in', 'suspended audio', 'audio blocked', 'audio paused during playback',
+  'TTS unavailable', 'bad audio',
+])(
+  'handles %s when Nora answers a greeting',
+  async scenario => {
+    const { window } = noraPage()
+    const chat = threads + '/existing-call'
+    window.localStorage.setItem(threadKey, 'existing-call')
+    let sent
+    let deliver
+    const fetch = vi.fn(async (path, options) => {
+      if (path === transcribe) return response({ text: 'Hello, Nora.' })
+      if (path === chat + '/send') {
+        sent = JSON.parse(options.body)
+        return response({ id: 'existing-call', turn: 'current-turn' })
+      }
+      if (path === chat) {
+        return new Promise(resolve => {
+          deliver = () => resolve(response({ state: 'idle', flags: [], items: [
+            { kind: 'userMessage', client_id: sent.requestId, text: sent.text },
+            { kind: 'agentMessage', phase: 'final_answer', text: 'Hello!' },
+          ] }))
+        })
+      }
+      if (path === speak) {
+        expect(JSON.parse(options.body)).toEqual({ text: 'Hello!' })
+        if (scenario === 'TTS unavailable') return response({ detail: 'Voice playback is unavailable on the laptop.' }, 503)
+        return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      throw new Error('Unexpected request: ' + path)
+    })
+    try {
+      const { audio, byId, feed, playback, status } = await openCall(window, fetch)
+      feed(8, 2000)
+      feed(45, 0)
+      await vi.waitFor(() => expect(deliver).toBeTypeOf('function'))
+      expect(fetch.mock.calls.filter(([path]) => path === speak)).toHaveLength(0)
+      if (scenario === 'mic noise') feed(1, 2000)
+      if (['suspended audio', 'audio blocked'].includes(scenario)) audio.state = 'suspended'
+      if (scenario === 'audio blocked') audio.resume.mockResolvedValue(undefined)
+      if (scenario === 'bad audio') audio.decodeAudioData = async () => { throw new Error('Invalid WAV') }
+      deliver()
+      const errors = {
+        'audio blocked': 'Browser audio is paused. Restart the call to try again.',
+        'TTS unavailable': 'Voice playback is unavailable on the laptop.',
+        'bad audio': 'The browser couldn’t decode Nora’s audio.',
+      }
+      if (errors[scenario]) {
+        await vi.waitFor(() => expect(status()).toContain(errors[scenario]))
+        expect(playback.start).not.toHaveBeenCalled()
+      } else {
+        await vi.waitFor(() => expect(playback.start).toHaveBeenCalledOnce())
+        expect(playback.connect).toHaveBeenCalledWith(audio.destination)
+        expect(audio.resume).toHaveBeenCalledTimes(scenario === 'suspended audio' ? 2 : 1)
+        if (scenario === 'barge-in') {
+          feed(7, 2000)
+          expect(playback.stop).not.toHaveBeenCalled()
+          feed(1, 2000)
+          expect(playback.stop).toHaveBeenCalledOnce()
+          expect(status()).toBe('Listening…')
+        }
+        if (scenario === 'audio paused during playback') {
+          audio.state = 'suspended'
+          audio.dispatchEvent(new window.Event('statechange'))
+          expect(playback.stop).toHaveBeenCalledOnce()
+          await vi.waitFor(() => expect(status()).toContain('Browser audio is paused.'))
+        }
+      }
+      expect(byId('call-reply').textContent).toBe('Nora: Hello!')
+      byId('call-toggle').click()
+    } finally {
+      window.close()
+    }
+  },
+)
 
 test.each(['preparing', 'playing'])('interrupts a %s reply and keeps the same call', async phase => {
   const { window } = noraPage()
