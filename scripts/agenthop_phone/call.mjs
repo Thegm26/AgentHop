@@ -1,7 +1,6 @@
 const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
 const status = document.getElementById('call-status');
-const meter = document.getElementById('call-meter');
 const micStatus = document.getElementById('call-mic-status');
 const mute = document.getElementById('call-mute');
 const interrupt = document.getElementById('call-interrupt');
@@ -10,6 +9,10 @@ const you = document.getElementById('call-you');
 const reply = document.getElementById('call-reply');
 const progress = document.getElementById('call-progress');
 const handoffs = document.getElementById('call-handoffs');
+const sessionView = document.getElementById('call-sessions');
+const sessionMessage = document.getElementById('call-sessions-message');
+const sessionCounts = document.getElementById('call-session-counts');
+const sessionStatuses = {running: 'Running', waiting: 'Waiting', open: 'Open', error: 'Error', unlinked: 'Unlinked'};
 const threads = '/agenthop/chat/api/threads';
 const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. When I give you a clear new, independent work request, start a separate Codex session with the task and return to the call as soon as the handoff is confirmed. Treat discussion and follow-ups as part of this call. Send to or stop an existing session only when I ask. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
 const threadKey = 'agenthop.nora.thread';
@@ -59,7 +62,7 @@ function rememberThread(id) {
 function showLevel(level) {
   if (level === micLevel) return;
   micLevel = level;
-  meter.style.setProperty('--mic-level', level);
+  panel.style.setProperty('--mic-level', level);
 }
 
 function showState(state, message) {
@@ -89,6 +92,7 @@ function finish(message = 'Call ended.') {
   const current = call;
   call = undefined;
   current.abort.abort();
+  if (current.sessionLookup) sessionView.hidden = true;
   stopSpeaking(current);
   current.mic?.disconnect();
   current.stream?.getTracks().forEach(track => track.stop());
@@ -313,6 +317,8 @@ async function waitForReply(current, requestId, sentText) {
 function captureSpeech(current) {
   const end = current.frames.length - Math.max(0, current.quiet - trailingFrames);
   const body = wav(current.frames.slice(0, end), current.audio.sampleRate);
+  const captureId = ++current.captureId;
+  if (current.sessionLookup) sessionView.hidden = true;
   resetSpeech(current);
   current.pending++;
   current.transcriptions = current.transcriptions.then(async () => {
@@ -330,17 +336,22 @@ function captureSpeech(current) {
         void speak(current, 'I’m here. Go ahead.');
         return;
       }
+      const sessionQuery = sessionStatusRequest(text);
+      if (sessionQuery) {
+        void showSessionOverview(current, captureId, sessionQuery);
+        return;
+      }
       const task = separateTask(text);
       if (task) {
         if (current.latest) showState('thinking', 'Working…');
         else listen(current);
-        void startSeparateWork(current, task);
+        void startSeparateWork(current, task, captureId);
         return;
       }
       current.pending++;
       current.outgoing = current.outgoing.then(async () => {
         try {
-          if (call === current) await sendSpeech(current, text);
+          if (call === current) await sendSpeech(current, text, captureId);
         } finally {
           current.pending--;
         }
@@ -351,6 +362,84 @@ function captureSpeech(current) {
       current.pending--;
     }
   });
+}
+
+function sessionStatusRequest(text) {
+  const command = text.toLowerCase().trim().replace(/^(?:(?:hey nora|nora|please)[,\s]+)+/, '')
+    .replace(/[.!?]+$/, '').replace(/,? please$/, '').replace(/(?: in master\s?view| right now)+$/, '')
+    .replace(/^(?:(?:can|could) you )?(?:show|tell) me /, '');
+  const count = command.match(/^how many (?:work )?(?:(running|waiting|open|active) )?(?:codex )?sessions?(?: (?:do (?:i|we) have|are(?: there| we)?))?(?: (running|waiting|open|active))?$/);
+  if (count) return count[1] || count[2] || 'all';
+  const subject = command.replace(/^(?:show |give me |what(?:'s| is) (?:the )?status of )/, '')
+    .replace(/^(?:a view of )?(?:my |our |the )?/, '');
+  if (/^(?:work |codex )?session (?:count|status|overview)$/.test(subject) ||
+      /^(?:active |work |codex )?sessions$/.test(subject)) return 'all';
+  return null;
+}
+
+function renderSessionOverview(message, counts) {
+  sessionCounts.replaceChildren();
+  for (const [state, label] of Object.entries(sessionStatuses)) {
+    if (!counts || (state === 'unlinked' && !counts[state])) continue;
+    const row = document.createElement('div');
+    const name = document.createElement('dt');
+    const value = document.createElement('dd');
+    row.dataset.state = state;
+    name.textContent = label;
+    value.textContent = counts[state];
+    row.append(name, value);
+    sessionCounts.append(row);
+  }
+  sessionCounts.hidden = !counts;
+  sessionView.hidden = false;
+  sessionMessage.textContent = message;
+}
+
+async function showSessionOverview(current, captureId, query) {
+  current.sessionLookup = captureId;
+  current.pending++;
+  showState('thinking', 'Checking work sessions…');
+  renderSessionOverview('Checking Masterview…');
+  const latest = () => call === current && current.captureId === captureId;
+  let spoken;
+  try {
+    // Let an in-flight call creation publish its private thread ID before counting.
+    await current.outgoing;
+    if (!latest()) return;
+    const {threads: rows, unlinked_terminals: terminals = []} = await request(current, '/agenthop/api/session-overview');
+    if (!latest()) return;
+    const privateThreads = new Set([current.thread, restoreThread()]);
+    let dismissed = [];
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('agenthop.dismissed-unsaved-chats'));
+      if (Array.isArray(saved)) dismissed = saved;
+    } catch { /* Masterview storage is optional. */ }
+    const counts = {running: 0, waiting: 0, open: 0, error: 0, unlinked: 0};
+    const active = new Set();
+    for (const row of rows) {
+      if (privateThreads.has(row.id) || row.archived || row.archived_in_agenthop || row.parent || row.is_agent ||
+          row.empty_failed_chat || dismissed.includes(row.id) || !Object.hasOwn(counts, row.state)) continue;
+      active.add(row.id);
+      counts[row.state]++;
+    }
+    for (const {last_requested_thread: hint} of terminals) {
+      if (!hint || (!privateThreads.has(hint) && !active.has(hint))) counts.unlinked++;
+    }
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    renderSessionOverview(total ? `${total} in Masterview` : 'No work sessions in Masterview.', total ? counts : null);
+    spoken = !total ? 'There are no work sessions in Masterview.'
+      : Object.hasOwn(counts, query) ? `${counts[query]} ${counts[query] === 1 ? 'session is' : 'sessions are'} ${query}.`
+      : `${total} work ${total === 1 ? 'session' : 'sessions'}. ${counts.running} running, ${counts.waiting} waiting.`;
+  } catch {
+    if (!latest()) return;
+    spoken = 'I couldn’t read the work sessions in Masterview.';
+    renderSessionOverview('Masterview unavailable. Ask again to retry.');
+  } finally {
+    if (current.sessionLookup === captureId) current.sessionLookup = null;
+    current.pending--;
+  }
+  if (!current.voiced && !current.speech) void speak(current, spoken);
+  else show(reply, 'Nora: ' + spoken);
 }
 
 function separateTask(text) {
@@ -368,7 +457,7 @@ function postVoice(current, path, text, requestId, worker = false) {
   });
 }
 
-async function startSeparateWork(current, task) {
+async function startSeparateWork(current, task, captureId) {
   const item = document.createElement('li');
   item.textContent = 'Starting a separate session…';
   handoffs.hidden = false;
@@ -379,7 +468,7 @@ async function startSeparateWork(current, task) {
     if (call !== current) return;
     if (!result.id) {
       item.textContent = result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.';
-      announceHandoff(current, item.textContent);
+      announceHandoff(current, item.textContent, captureId);
       return;
     }
     const link = document.createElement('a');
@@ -388,25 +477,27 @@ async function startSeparateWork(current, task) {
     link.rel = 'noopener';
     link.textContent = task;
     item.replaceChildren(result.turn ? 'Started · ' : 'Submitted · ', link);
-    announceHandoff(current, result.turn ? 'I started a separate Codex session.' : 'I submitted the task to a separate Codex session.');
+    announceHandoff(current, result.turn ? 'I started a separate Codex session.' : 'I submitted the task to a separate Codex session.', captureId);
   } catch (error) {
     if (call !== current) return;
     item.textContent = 'Session start could not be confirmed. ' + error.message;
-    announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.');
+    announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId);
   }
 }
 
-function announceHandoff(current, text) {
+function announceHandoff(current, text, captureId) {
+  if (current.captureId !== captureId) return;
   if (current.speech || current.pending || current.voiced) show(reply, 'Nora: ' + text);
   else void speak(current, text);
 }
 
-async function playReply(current, requestId, sentText) {
+async function playReply(current, requestId, sentText, captureId) {
   try {
     const answer = await waitForReply(current, requestId, sentText);
     if (!answer || call !== current || current.latest !== requestId) return;
     current.latest = null;
     show(progress, '');
+    if (captureId !== current.captureId) return;
     if (current.pending || current.voiced) {
       show(reply, 'Nora: ' + answer);
       if (!current.pending) listen(current);
@@ -422,7 +513,7 @@ async function playReply(current, requestId, sentText) {
   }
 }
 
-async function sendSpeech(current, text) {
+async function sendSpeech(current, text, captureId) {
   try {
     showState('thinking', 'Sending to Nora…');
     const requestId = crypto.randomUUID();
@@ -441,7 +532,7 @@ async function sendSpeech(current, text) {
     current.latest = requestId;
     show(progress, '');
     showState('thinking', 'Working…');
-    void playReply(current, requestId, sentText);
+    void playReply(current, requestId, sentText, captureId);
   } catch (error) {
     if (call !== current) return;
     if (error.status === 404 && current.thread) {
@@ -492,7 +583,7 @@ async function start() {
     return;
   }
   noraThread = restoreThread();
-  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(),
+  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0,
     transcriptions: Promise.resolve(), pending: 0};
   call = current;
   toggle.textContent = 'End call';
@@ -504,6 +595,7 @@ async function start() {
   show(you, '');
   show(reply, '');
   show(progress, '');
+  sessionView.hidden = true;
   showState('idle', 'Waiting for microphone…');
   try {
     current.audio = new Audio();
@@ -541,6 +633,15 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
   document.querySelector('.agenthop-home').remove();
   document.title = 'Nora · AgentHop';
   panel.hidden = false;
+  const syncPuppetVisibility = () => panel.toggleAttribute('data-puppet-paused', document.hidden);
+  syncPuppetVisibility();
+  document.addEventListener('visibilitychange', syncPuppetVisibility);
+  if ('IntersectionObserver' in window) {
+    const avatar = panel.querySelector('.call-avatar');
+    new IntersectionObserver(([entry]) => {
+      avatar.toggleAttribute('data-offscreen', !entry.isIntersecting);
+    }).observe(avatar);
+  }
   showThread(noraThread);
   toggle.addEventListener('click', () => {
     if (call) finish();

@@ -60,28 +60,49 @@
   </main>
   <main id="call-panel" class="nora-window" aria-labelledby="call-name" data-call-state="idle" hidden>
     <header class="call-identity">
-      <div class="call-avatar" aria-hidden="true">
-        <span class="call-avatar-antenna"></span>
-        <span class="call-avatar-face">
-          <span class="call-avatar-eyes"></span>
-          <span class="call-avatar-mouth"></span>
-        </span>
-      </div>
-      <div>
-        <h1 id="call-name">Nora</h1>
+      <div class="call-heading">
+        <div>
+          <h1 id="call-name">Nora</h1>
+          <p id="call-status" role="status">Ready to call</p>
+        </div>
         <div class="call-listening-status">
           <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="call-mic-status" hidden></span>
         </div>
-        <p id="call-status" role="status">Call idle</p>
+      </div>
+      <div class="call-avatar" aria-hidden="true">
+        <div class="call-puppet">
+          <div class="puppet-rig">
+            <div class="puppet-leg puppet-left"></div>
+            <div class="puppet-leg puppet-right"></div>
+            <div class="puppet-arm puppet-left"></div>
+            <div class="puppet-arm puppet-right"></div>
+            <div class="puppet-body"></div>
+            <div class="puppet-head">
+              <div class="puppet-antenna"></div>
+              <div class="puppet-face">
+                <div class="puppet-eyes"></div>
+                <div class="puppet-mouth"></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </header>
     <div class="call-controls">
       <button id="call-toggle" type="button">Start call</button>
       <button id="call-mute" type="button" hidden disabled>Mute mic</button>
-      <button id="call-interrupt" type="button" hidden>Interrupt Nora</button>
+      <button id="call-interrupt" type="button" aria-label="Interrupt Nora" hidden>Interrupt</button>
       <a id="call-chat" target="_blank" rel="noopener" hidden>Call history</a>
     </div>
+    <section id="call-sessions" aria-labelledby="call-sessions-title" hidden>
+      <div class="call-sessions-heading">
+        <h2 id="call-sessions-title">Work sessions</h2>
+        <a href="/agenthop/" target="_blank" rel="noopener">Masterview</a>
+      </div>
+      <p id="call-sessions-message" role="status"></p>
+      <dl id="call-session-counts" hidden></dl>
+    </section>
     <div class="call-conversation">
       <p id="call-you" hidden></p>
       <p id="call-progress" aria-live="polite" hidden></p>

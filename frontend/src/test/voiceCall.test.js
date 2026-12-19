@@ -168,7 +168,7 @@ test('shows microphone activity only while listening with the microphone on', as
   try {
     const { byId, feed } = await openCall(window, fetch)
     const state = () => byId('call-panel').dataset.callState
-    const level = () => Number(byId('call-meter').style.getPropertyValue('--mic-level'))
+    const level = () => Number(byId('call-panel').style.getPropertyValue('--mic-level'))
     expect(state()).toBe('listening')
     feed(1, 2000)
     expect(level()).toBeGreaterThan(0)
@@ -278,7 +278,7 @@ test('captures and sends a follow-up while the first turn is still active', asyn
     await vi.waitFor(() => expect(byId('call-progress').textContent).toBe('I found the build log.\nRunning a command…'))
     expect(byId('call-mic-status').textContent).toBe('Mic on')
     feed(8, 2000)
-    expect(Number(byId('call-meter').style.getPropertyValue('--mic-level'))).toBeGreaterThan(0)
+    expect(Number(byId('call-panel').style.getPropertyValue('--mic-level'))).toBeGreaterThan(0)
     feed(45, 0)
     await vi.waitFor(() => expect(sent).toHaveLength(2))
     expect(sent[1]).toMatchObject({ path: threads + '/existing-call/send', text: 'By the way, check the tests too.', voice: true })
@@ -473,6 +473,119 @@ test.each([
     const answer = 'The changes are ready for a wider test. ' + markup
       + ' I’ll check the second example before marking the work as complete. That will give us time to compare the results.'
     expect(window.speechChunks(answer)).toEqual([answer])
+  } finally {
+    window.close()
+  }
+})
+
+test('a spoken count shows Masterview work statuses and excludes the private Nora call', async () => {
+  const { window } = noraPage()
+  const nora = '01a28e33-ace4-7292-9376-84c39e850a5a'
+  window.localStorage.setItem(threadKey, nora)
+  window.localStorage.setItem('agenthop.dismissed-unsaved-chats', JSON.stringify(['dismissed']))
+  const overview = {
+    threads: [
+      { id: nora, state: 'running' },
+      { id: 'build', state: 'running' },
+      { id: 'review', state: 'waiting' },
+      { id: 'other', state: 'open' },
+      { id: 'broken', state: 'error' },
+      { id: 'saved', state: null },
+      { id: 'archived', state: 'open', archived: true },
+      { id: 'archived-by-board', state: 'open', archived_in_agenthop: true },
+      { id: 'child', state: 'running', parent: 'build' },
+      { id: 'agent', state: 'running', is_agent: true },
+      { id: 'failed', state: 'error', empty_failed_chat: true },
+      { id: 'dismissed', state: 'open' },
+    ],
+    unlinked_terminals: [
+      { pid: 1 },
+      { pid: 2, last_requested_thread: 'build' },
+      { pid: 3, last_requested_thread: nora },
+    ],
+  }
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: 'Nora, how many sessions do I have?' })
+    if (path === '/agenthop/api/session-overview') return response(overview)
+    if (path === speak) {
+      expect(JSON.parse(options.body)).toEqual({ text: '5 work sessions. 1 running, 1 waiting.' })
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(1) }
+    }
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    expect(byId('call-sessions').hidden).toBe(true)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toBe('Speaking…'))
+    expect(byId('call-sessions').hidden).toBe(false)
+    expect(byId('call-sessions-message').textContent).toBe('5 in Masterview')
+    expect([...byId('call-session-counts').children].map(row => row.textContent))
+      .toEqual(['Running1', 'Waiting1', 'Open1', 'Error1', 'Unlinked1'])
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([transcribe, '/agenthop/api/session-overview', speak])
+  } finally {
+    window.close()
+  }
+})
+
+test.each([
+  [response({ threads: [] }), 'No work sessions in Masterview.', 'There are no work sessions in Masterview.'],
+  [response({ detail: 'Offline' }, 503), 'Masterview unavailable. Ask again to retry.', 'I couldn’t read the work sessions in Masterview.'],
+])('a spoken session status request handles empty or unavailable inventory', async (inventory, message, spoken) => {
+  const { window } = noraPage()
+  const fetch = vi.fn(async (path, options) => {
+    if (path === transcribe) return response({ text: 'Show me a view of my sessions.' })
+    if (path === '/agenthop/api/session-overview') return inventory
+    if (path === speak) {
+      expect(JSON.parse(options.body)).toEqual({ text: spoken })
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(1) }
+    }
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toBe('Speaking…'))
+    expect(byId('call-sessions').hidden).toBe(false)
+    expect(byId('call-sessions-message').textContent).toBe(message)
+    expect(byId('call-session-counts').hidden).toBe(true)
+  } finally {
+    window.close()
+  }
+})
+
+test('a newer status question replaces a pending overview and speaks the requested count', async () => {
+  const { window } = noraPage()
+  const questions = ['How many sessions?', 'How many sessions are running?']
+  let finishOldOverview
+  const oldOverview = new Promise(resolve => { finishOldOverview = resolve })
+  const inventory = vi.fn()
+    .mockReturnValueOnce(oldOverview)
+    .mockResolvedValueOnce(response({ threads: [
+      { id: 'build', state: 'running' },
+      { id: 'review', state: 'waiting' },
+    ] }))
+  const speech = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) }))
+  const fetch = async (path, options) => {
+    if (path === transcribe) return response({ text: questions.shift() })
+    if (path === '/agenthop/api/session-overview') return inventory()
+    if (path === speak) return speech(JSON.parse(options.body).text)
+    throw new Error('Unexpected request: ' + path)
+  }
+  try {
+    const { byId, feed, status } = await openCall(window, fetch)
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(inventory).toHaveBeenCalledTimes(1))
+    feed(8, 2000)
+    feed(45, 0)
+    await vi.waitFor(() => expect(status()).toBe('Speaking…'))
+    finishOldOverview(response({ threads: [] }))
+    await oldOverview
+    await vi.waitFor(() => expect(byId('call-sessions-message').textContent).toBe('2 in Masterview'))
+    expect(speech).toHaveBeenCalledExactlyOnceWith('1 session is running.')
   } finally {
     window.close()
   }
