@@ -99,17 +99,33 @@ function finish(message = 'Call ended.') {
   panel.removeAttribute('data-nora-handoff');
   current.abort.abort();
   if (current.sessionLookup) sessionView.hidden = true;
+  closeVoice(current);
+  show(progress, '');
+  showState('idle', message);
+}
+
+function closeVoice(current) {
   stopSpeaking(current);
   current.mic?.disconnect();
   current.stream?.getTracks().forEach(track => track.stop());
   current.audio?.close().catch(() => {});
+  current.mic = current.stream = current.audio = undefined;
+  current.muted = false;
+  resetSpeech(current);
   toggle.textContent = 'Start call';
   toggle.removeAttribute('data-active');
   mute.disabled = true;
   mute.hidden = true;
   showMic('off');
-  show(progress, '');
-  showState('idle', message);
+}
+
+function endVoice(current, message = 'Call ended.') {
+  if (!isTyped(current, current.utteranceId)) {
+    finish(message);
+    return;
+  }
+  closeVoice(current);
+  if (!current.latest && !current.pending && !current.launches) listen(current, message);
 }
 
 function listen(current, message = 'Listening…') {
@@ -272,12 +288,20 @@ async function playSpeech(current, speech, buffer) {
   });
 }
 
-async function speak(current, text) {
-  if (!current.audio) {
+function isTyped(current, captureId) {
+  return captureId !== undefined && captureId === current.textCapture;
+}
+
+function respond(current, text, captureId) {
+  if (isTyped(current, captureId) || !current.audio) {
     show(reply, 'Nora: ' + text);
-    showState('answering', 'Reply ready');
-    return true;
+    listen(current);
+    return;
   }
+  void speak(current, text);
+}
+
+async function speak(current, text) {
   stopSpeaking(current);
   const speech = {abort: new AbortController()};
   current.speech = speech;
@@ -352,7 +376,7 @@ async function waitForReply(current, requestId, sentText) {
     }
     await new Promise(resolve => setTimeout(resolve, 850));
   }
-  if (watching()) throw new Error('Nora has not answered yet. You can keep talking or check the call chat.');
+  if (watching()) throw new Error('Nora has not answered yet. Check conversation history for updates.');
 }
 
 function captureSpeech(current) {
@@ -364,17 +388,17 @@ function captureSpeech(current) {
   current.pending++;
   current.transcriptions = current.transcriptions.then(async () => {
     try {
-      if (call !== current) return;
+      if (call !== current || captureId < current.textCapture) return;
       showState('thinking', 'Transcribing…');
       const {text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body});
-      if (call !== current) return;
+      if (call !== current || captureId < current.textCapture) return;
       if (!text) {
         if (!current.latest) listen(current);
         return;
       }
       submitMessage(current, text, captureId);
     } catch (error) {
-      if (call === current) listen(current, error.message + ' Speak again to retry.');
+      if (call === current && !(captureId < current.textCapture)) listen(current, error.message + ' Speak again to retry.');
     } finally {
       current.pending--;
       deliverReply(current);
@@ -387,7 +411,7 @@ function submitMessage(current, text, captureId) {
   deliverReply(current);
   show(you, 'You: ' + text);
   if (/^nora[.!?\s]*$/i.test(text.trim())) {
-    void speak(current, 'I’m here. Go ahead.');
+    respond(current, 'I’m here. Go ahead.', captureId);
     return;
   }
   const sessionQuery = sessionStatusRequest(text);
@@ -490,7 +514,7 @@ async function showSessionOverview(current, captureId, query) {
     if (current.sessionLookup === captureId) current.sessionLookup = null;
     current.pending--;
   }
-  if (!current.voiced && !current.speech) void speak(current, spoken);
+  if (!current.voiced && !current.speech) respond(current, spoken, captureId);
   else show(reply, 'Nora: ' + spoken);
 }
 
@@ -561,7 +585,7 @@ async function startSeparateWork(current, task, captureId, batch = false) {
 function announceHandoff(current, text, captureId) {
   if (current.captureId !== captureId) return;
   if (current.speech || current.pending || current.voiced) show(reply, 'Nora: ' + text);
-  else void speak(current, text);
+  else respond(current, text, captureId);
 }
 
 function deliverReply(current) {
@@ -573,7 +597,7 @@ function deliverReply(current) {
     return;
   }
   // Give an in-progress capture time to become a transcript before letting it supersede a reply.
-  if (current.pending || current.voiced >= minVoiceFrames) return;
+  if (current.pending || (!isTyped(current, ready.captureId) && current.voiced >= minVoiceFrames)) return;
   current.readyReply = null;
   current.latest = null;
   let {answer} = ready;
@@ -582,7 +606,7 @@ function deliverReply(current) {
     panel.dispatchEvent(new CustomEvent('nora:drawing-answer', {detail: result}));
     answer = result.answer;
   }
-  void speak(current, answer);
+  respond(current, answer, ready.captureId);
 }
 
 async function playReply(current, requestId, sentText, captureId, drawing) {
@@ -605,7 +629,10 @@ async function sendSpeech(current, text, captureId, drawing) {
   try {
     showState('pending', 'Sending to Nora…');
     const requestId = crypto.randomUUID();
-    const sentText = current.thread ? text : opening + text;
+    const instructions = isTyped(current, captureId)
+      ? 'You are Nora in AgentHop Masterview. Answer the message directly and report verified results for any work you hand off. My first message follows.\n\n'
+      : opening;
+    const sentText = current.thread ? text : instructions + text;
     const result = await postVoice(current, threads + (current.thread ? '/' + current.thread + '/send' : ''),
       sentText, requestId);
     if (call !== current) return;
@@ -629,12 +656,12 @@ async function sendSpeech(current, text, captureId, drawing) {
       if (saved && saved !== current.thread) {
         current.thread = saved;
         showThread(saved);
-        listen(current, 'Saved conversation restored. Speak again to continue.');
+        listen(current, 'Saved conversation restored. ' + (isTyped(current, captureId) ? 'Send your message again to continue.' : 'Speak again to continue.'));
         return;
       }
       current.thread = undefined;
       rememberThread(undefined);
-      listen(current, 'Previous conversation unavailable. Speak again to start fresh.');
+      listen(current, 'Previous conversation unavailable. ' + (isTyped(current, captureId) ? 'Send your message again to start fresh.' : 'Speak again to start fresh.'));
       return;
     }
     listen(current, error.message);
@@ -690,35 +717,39 @@ async function start() {
   show(progress, '');
   sessionView.hidden = true;
   showState('pending', 'Waiting for microphone…');
+  let audio;
+  const starting = () => call === current && current.audio === audio;
   try {
-    current.audio = new Audio();
+    audio = current.audio = new Audio();
     const frameBytes = 2 * Math.round(current.audio.sampleRate / 50);
     current.maxFrames = Math.min(1000, Math.floor((4 * 1024 * 1024 - 44) / frameBytes));
     await current.audio.resume();
-    if (call !== current) return;
+    if (!starting()) return;
     const stream = await navigator.mediaDevices.getUserMedia({audio: {
       channelCount: 1, echoCancellation: true, noiseSuppression: true,
     }});
-    if (call !== current) {
+    if (!starting()) {
       stream.getTracks().forEach(track => track.stop());
       return;
     }
     current.stream = stream;
     await current.audio.audioWorklet.addModule('/agenthop/call-mic.mjs');
-    if (call !== current) return;
+    if (!starting()) return;
     current.mic = new AudioWorkletNode(current.audio, 'call-mic');
-    current.mic.port.onmessage = event => onFrame(current, event.data);
+    current.mic.port.onmessage = event => {
+      if (starting()) onFrame(current, event.data);
+    };
     current.audio.createMediaStreamSource(stream).connect(current.mic);
     current.mic.connect(current.audio.destination);
     stream.getAudioTracks()[0].addEventListener('ended', () => {
-      if (call === current) finish('Microphone disconnected.');
+      if (starting()) endVoice(current, 'Microphone disconnected.');
     });
     resetSpeech(current);
     mute.disabled = false;
     showMic('live');
     listen(current, current.thread ? 'Resumed. Listening…' : 'Listening…');
   } catch (error) {
-    if (call === current) finish(error.name === 'NotAllowedError' ? 'Allow microphone access and start the call again.' : 'Could not open the microphone.');
+    if (starting()) endVoice(current, error.name === 'NotAllowedError' ? 'Allow microphone access and start the call again.' : 'Could not open the microphone.');
   }
 }
 
@@ -741,11 +772,16 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
     const text = messageInput.value.trim();
     if (!text) return;
     const current = call || createConversation();
+    stopSpeaking(current);
+    resetSpeech(current);
+    if (current.sessionLookup) sessionView.hidden = true;
+    current.textCapture = ++current.captureId;
     messageInput.value = '';
-    submitMessage(current, text, ++current.captureId);
+    messageInput.focus();
+    submitMessage(current, text, current.textCapture);
   });
   toggle.addEventListener('click', () => {
-    if (call?.audio) finish();
+    if (call?.audio) endVoice(call);
     else void start();
   });
   mute.addEventListener('click', () => {

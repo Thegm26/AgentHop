@@ -81,6 +81,51 @@ function response(body, status = 200) {
   return { ok: status < 400, status, json: async () => body }
 }
 
+test.each([
+  { active: false, hangUp: false },
+  { active: true, hangUp: false },
+  { active: true, hangUp: true },
+])('typed replies stay silent (voice active: $active, hang up: $hangUp)', async ({ active, hangUp }) => {
+  const { window } = noraPage()
+  const byId = id => window.document.getElementById(id)
+  let releaseReply
+  const reply = new Promise(resolve => { releaseReply = resolve })
+  const sent = []
+  const fetch = vi.fn(async (path, options) => {
+    if (path === threads || path === threads + '/nora-thread/send') {
+      sent.push(JSON.parse(options.body))
+      return response({ id: 'nora-thread', turn: true })
+    }
+    if (path === threads + '/nora-thread') return reply
+    throw new Error('Unexpected request: ' + path)
+  })
+  try {
+    if (active) await openCall(window, fetch)
+    else {
+      window.fetch = fetch
+      window.eval(call)
+    }
+    byId('nora-text').value = 'Check the build.'
+    byId('nora-message').requestSubmit()
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(threads + '/nora-thread', expect.anything()))
+    expect(byId('call-you').textContent).toBe('You: Check the build.')
+    expect(byId('nora-text').value).toBe('')
+    expect(window.document.activeElement).toBe(byId('nora-text'))
+    if (hangUp) byId('call-toggle').click()
+    releaseReply(response({ flags: [], state: 'idle', items: [
+      { kind: 'userMessage', client_id: sent[0].requestId, text: sent[0].text },
+      { kind: 'agentMessage', phase: 'final_answer', text: 'The build passed.' },
+    ] }))
+    await vi.waitFor(() => expect(byId('call-reply').textContent).toBe('Nora: The build passed.'))
+    expect(byId('call-toggle').textContent).toBe(active && !hangUp ? 'End call' : 'Start call')
+    expect(window.localStorage.getItem(threadKey)).toBe('nora-thread')
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([threads, threads + '/nora-thread'])
+  } finally {
+    window.dispatchEvent(new window.Event('pagehide'))
+    window.close()
+  }
+})
+
 test('Masterview opens and refocuses a separate Nora window', () => {
   const { window } = new JSDOM(board, { runScripts: 'outside-only', url: 'https://agenthop.test/agenthop/' })
   const focus = vi.fn()

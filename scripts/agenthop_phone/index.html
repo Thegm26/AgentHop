@@ -65,7 +65,7 @@
       <div class="call-heading">
         <div>
           <h1 id="call-name">Nora</h1>
-          <p id="call-status" role="status">Ready to call</p>
+          <p id="call-status" role="status">Ready</p>
         </div>
         <div class="call-listening-status">
           <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -98,7 +98,7 @@
       <button id="call-toggle" type="button">Start call</button>
       <button id="call-mute" type="button" hidden disabled>Mute mic</button>
       <button id="call-interrupt" type="button" aria-label="Interrupt Nora" hidden>Interrupt</button>
-      <a id="call-chat" target="_blank" rel="noopener" hidden>Call history</a>
+      <a id="call-chat" target="_blank" rel="noopener" hidden>Conversation history</a>
     </div>
     <section id="call-sessions" aria-labelledby="call-sessions-title" hidden>
       <div class="call-sessions-heading">
@@ -109,9 +109,9 @@
       <dl id="call-session-counts" hidden></dl>
     </section>
     <form id="nora-message" class="nora-message">
-      <label for="nora-text">Ask Nora</label>
+      <label for="nora-text">Message Nora</label>
       <div>
-        <input id="nora-text" placeholder="Try “Draw a cat”" required maxlength="2000">
+        <input id="nora-text" name="message" type="text" autocomplete="off" required maxlength="2000">
         <button type="submit">Send</button>
       </div>
     </form>
