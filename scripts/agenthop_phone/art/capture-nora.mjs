@@ -1,4 +1,4 @@
-import { CLIPS, FRAMES_PER_BEAT, GESTURES, VARIATIONS } from './nora-motion.mjs';
+import { CLIPS, FRAMES_PER_BEAT, GESTURES, VARIATIONS, WORK_FRAMES } from './nora-motion.mjs';
 import { createNoraScene } from './nora-scene.mjs';
 
 const size = 192;
@@ -9,8 +9,22 @@ scene.resize(size, size);
 const sheets = {};
 const sequences = new Set();
 
-for (const state of Object.keys(CLIPS)) {
+const workingOnly = new URLSearchParams(location.search).has('working');
+for (const state of workingOnly ? ['working'] : Object.keys(CLIPS)) {
   const atlas = document.createElement('canvas');
+  if (state === 'working') {
+    atlas.width = columns * size;
+    atlas.height = Math.ceil(WORK_FRAMES / columns) * size;
+    const context = atlas.getContext('2d');
+    for (let frame = 0; frame < WORK_FRAMES; frame++) {
+      scene.rig.pose({state, progress: frame / WORK_FRAMES}, 0, true);
+      scene.paint(state, 0, false);
+      context.drawImage(canvas, frame % columns * size, Math.floor(frame / columns) * size, size, size);
+      if (frame % columns === 0) await new Promise(requestAnimationFrame);
+    }
+    sheets[state] = atlas.toDataURL('image/webp', .82).split(',')[1];
+    continue;
+  }
   const listening = state === 'listening';
   const count = GESTURES.length * FRAMES_PER_BEAT * (listening ? 2 : 1);
   atlas.width = columns * size;
@@ -87,5 +101,6 @@ const file = new Blob([
 const link = document.createElement('a');
 link.download = 'nora-frames.mjs';
 link.href = URL.createObjectURL(file);
-link.textContent = `Download Nora animation frames (${sequences.size} verified motions)`;
+link.textContent = workingOnly ? 'Download Nora’s workstation frames'
+  : `Download Nora animation frames (${sequences.size} verified gesture sequences and the workstation loop)`;
 document.body.append(link);

@@ -235,7 +235,7 @@ async function bounded(signal, milliseconds, message, operation) {
   }
 }
 
-function request(current, path, {signal = current.abort.signal, ...options} = {}) {
+function request(current, path, {signal = current?.abort.signal || new AbortController().signal, ...options} = {}) {
   const transcription = path.endsWith('/transcribe');
   const replyWait = path.includes('/voice-reply?');
   const message = options.method === 'POST' && !transcription
@@ -1234,11 +1234,156 @@ function mountDrawingResults(panel) {
   });
 }
 
+function mountOpenSessions() {
+  const list = document.getElementById('nora-open-sessions-list');
+  const refresh = document.getElementById('nora-open-sessions-refresh');
+  const message = document.getElementById('nora-open-sessions-status');
+  let loading = false;
+
+  async function load() {
+    if (loading) return;
+    loading = true;
+    refresh.setAttribute('aria-disabled', 'true');
+    message.textContent = 'Loading open sessions…';
+    try {
+      // This is the same roster and live flag used by agenthop_list_sessions(open_only).
+      const {threads: roster} = await request(null, threads);
+      const open = roster.filter(session => session.live && !session.archived);
+      list.replaceChildren(...open.map(session => {
+        const row = document.createElement('li');
+        const link = document.createElement('a');
+        link.textContent = session.title || 'Untitled conversation';
+        link.href = `/agenthop/?session=${encodeURIComponent(session.id)}`;
+        link.target = 'AgentHopMasterview';
+        row.append(link);
+        return row;
+      }));
+      list.hidden = !open.length;
+      message.textContent = open.length ? '' : 'No open sessions.';
+    } catch {
+      message.textContent = list.hidden ? 'Open sessions unavailable. Try refreshing.' :
+        'Couldn’t refresh open sessions. Showing the previous list.';
+    } finally {
+      loading = false;
+      refresh.removeAttribute('aria-disabled');
+    }
+  }
+
+  refresh.addEventListener('click', () => void load());
+  void load();
+}
+
+function mountAccountUsage() {
+  const disclosure = document.getElementById('nora-usage');
+  const list = document.getElementById('nora-usage-accounts');
+  const refresh = document.getElementById('nora-usage-refresh');
+  const message = document.getElementById('nora-usage-status');
+  const endpoint = '/agenthop/api/session-accounts';
+  const resetFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+  const windows = [
+    ['5-hour', 'five_hour_used', 'five_hour_reset'],
+    ['Weekly', 'weekly_used', 'weekly_reset'],
+  ];
+  let accounts;
+  let checkAgain = false;
+  let resetTimer;
+
+  function node(tag, value, className) {
+    const element = document.createElement(tag);
+    if (value) element.textContent = value;
+    if (className) element.className = className;
+    return element;
+  }
+
+  function render() {
+    clearTimeout(resetTimer);
+    const now = Date.now();
+    let nextReset = Infinity;
+    list.replaceChildren(...accounts.map(account => {
+      const row = node('li');
+      row.append(node('strong', account.id));
+      if (account.active) row.append(node('span', 'Selected', 'nora-usage-selected'));
+      const unavailable = account.duplicate ? 'Duplicate account' :
+        !account.authenticated ? 'Sign-in required' :
+          account.status === 'error' ? 'Usage check failed' : '';
+      if (unavailable) {
+        row.append(node('p', unavailable, 'nora-usage-note'));
+        return row;
+      }
+      const limits = node('dl', '', 'nora-usage-limits');
+      for (const [label, usedKey, resetKey] of windows) {
+        const used = account[usedKey];
+        const reset = new Date(account[resetKey] * 1000);
+        const knownReset = account[resetKey] > 0 && Number.isFinite(reset.getTime());
+        const expired = knownReset && reset.getTime() <= now;
+        if (knownReset && !expired) nextReset = Math.min(nextReset, reset.getTime());
+        const knownUsage = Number.isFinite(used) && used >= 0 && used <= 100;
+        const limit = node('div');
+        const value = node('dd', expired ? 'Stale' : knownUsage ? `${100 - used}% left` : 'Usage unknown');
+        const resetLabel = knownReset ? `${expired ? 'Reset was due' : 'Resets'} ${resetFormat.format(reset)}` : 'Reset time unknown';
+        value.append(node('small', resetLabel));
+        limit.append(node('dt', label), value);
+        limits.append(limit);
+      }
+      row.append(limits);
+      return row;
+    }));
+    if (disclosure.open && !document.hidden && Number.isFinite(nextReset)) {
+      resetTimer = setTimeout(render, Math.min(nextReset - now, 2_147_483_647));
+    }
+  }
+
+  async function load(force = false) {
+    if (!disclosure.isConnected || !disclosure.open || document.hidden) return;
+    if (refresh.disabled) {
+      checkAgain = true;
+      return;
+    }
+    refresh.disabled = true;
+    message.textContent = 'Checking account usage…';
+    try {
+      const data = await request(null, force ? endpoint + '/refresh' : endpoint, force ? {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+      } : {});
+      accounts = data.accounts.slice().sort((a, b) => Number(b.active) - Number(a.active));
+      render();
+      message.textContent = accounts.length ? 'Last reported usage. Reset times are local.' : 'No Codex accounts configured.';
+    } catch {
+      if (accounts) render();
+      message.textContent = accounts?.length ? 'Couldn’t update usage. Showing the previous snapshot.' : 'Account usage unavailable. Try refreshing.';
+    } finally {
+      refresh.disabled = false;
+      if (checkAgain) {
+        checkAgain = false;
+        void load();
+      }
+    }
+  }
+
+  disclosure.addEventListener('toggle', () => {
+    if (!disclosure.open) clearTimeout(resetTimer);
+    else void load();
+  });
+  refresh.addEventListener('click', () => void load(true));
+  window.addEventListener('storage', event => {
+    if (event.key === 'agenthop.account.changed') void load();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (disclosure.open && !document.hidden) {
+      if (accounts) render();
+      else if (!refresh.disabled) void load();
+    }
+  });
+  if (disclosure.open) void load();
+}
+
 if (new URLSearchParams(location.search).get('view') === 'nora') {
   mountDrawingResults(panel);
   document.querySelector('.agenthop-home').remove();
   document.title = 'Nora · AgentHop';
   panel.hidden = false;
+  mountAccountUsage();
+  mountOpenSessions();
   const syncPuppetVisibility = () => panel.toggleAttribute('data-puppet-paused', document.hidden);
   syncPuppetVisibility();
   document.addEventListener('visibilitychange', syncPuppetVisibility);
@@ -1292,6 +1437,7 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
   });
   window.addEventListener('pagehide', () => finish());
 } else {
+  window.name = 'AgentHopMasterview';
   const launcher = document.getElementById('open-nora');
   let noraWindow;
   launcher.addEventListener('click', event => {

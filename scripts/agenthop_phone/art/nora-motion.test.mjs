@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BEAT_SECONDS, CLIPS, createChoreography, VARIATIONS } from './nora-motion.mjs';
+import { BEAT_SECONDS, CLIPS, createChoreography, noraMotion, VARIATIONS, WORK_SECONDS } from './nora-motion.mjs';
 
 function cyclicKey(motifs) {
   return motifs.map((_, phase) => [...motifs.slice(phase), ...motifs.slice(0, phase)].join('/')).sort()[0];
@@ -9,7 +9,7 @@ function cyclicKey(motifs) {
 test('the catalog contains at least 2,000 state-specific motions with no repeated cycles', () => {
   const keys = new Set(VARIATIONS.map(cyclicKey));
   assert.equal(keys.size, VARIATIONS.length);
-  assert(keys.size * Object.keys(CLIPS).length >= 2000);
+  assert(keys.size * Object.keys(BEAT_SECONDS).length >= 2000);
   assert(VARIATIONS.every(motifs => motifs.length === 4 && new Set(motifs).size === motifs.length));
 });
 
@@ -40,5 +40,26 @@ test('reduced motion holds each state anchor and motion restarts on preference c
     assert.equal(initial.progress, 0);
     assert.equal(play(state, .05, false).progress, 0);
     assert(play(state, .05, false).progress > 0);
+  }
+});
+
+test('work has one continuous authored loop and starts fresh on re-entry', () => {
+  const play = createChoreography();
+  assert.equal(play('working', 0, false).progress, 0);
+  assert.equal(play('working', WORK_SECONDS / 2, false).progress, .5);
+  assert.equal(play('working', WORK_SECONDS / 2, false).progress, 0);
+  play('idle', .05, false);
+  assert.equal(play('working', .05, false).progress, 0);
+});
+
+test('the desk uses the explicit work pose and mic input only animates live listening', () => {
+  const panel = {dataset: {}, style: {getPropertyValue: () => '.8'}};
+  for (const pose of ['pending', 'thinking', 'working', 'listening', 'answering']) {
+    const callState = {working: 'thinking', answering: 'speaking'}[pose] ?? pose;
+    for (const micState of ['live', 'muted']) {
+      panel.dataset = {noraPose: pose, callState, micState};
+      const state = {pending: 'idle', thinking: 'idle', answering: 'speaking'}[pose] ?? pose;
+      assert.deepEqual(noraMotion(panel), {state, input: state === 'listening' && micState === 'live' ? .8 : 0});
+    }
   }
 });

@@ -18,6 +18,7 @@ function noraPage() {
     runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://agenthop.test/agenthop/?view=nora',
   })
   const { window } = page
+  window.document.getElementById('nora-usage').open = false
   const close = window.close.bind(window)
   window.close = () => {
     window.dispatchEvent(new window.Event('pagehide'))
@@ -35,6 +36,7 @@ async function openCall(window, fetch) {
   let micGeneration = 0
   const spoken = []
   window.fetch = (path, options) => {
+    if (path === threads && !options.method) return Promise.resolve(response({ threads: [] }))
     if (path === speak) spoken.push(JSON.parse(options.body).text)
     return fetch(path, options)
   }
@@ -774,6 +776,7 @@ test('Nora exchanges typed messages without opening a microphone or playing audi
   const thread = '1c185087-568b-49dd-a7c2-d04d611506bb'
   const sent = []
   window.fetch = vi.fn(async (path, options) => {
+    if (path === threads && !options.method) return response({ threads: [] })
     if (path === threads || path === threads + '/' + thread + '/send') {
       sent.push(JSON.parse(options.body))
       return response({ id: thread, turn: true })
@@ -798,9 +801,10 @@ test('Nora exchanges typed messages without opening a microphone or playing audi
     const input = document.getElementById('nora-message')
     const log = document.getElementById('nora-messages')
     expect(panel.hidden).toBe(false)
+    const startupRequests = window.fetch.mock.calls.length
     input.value = '   '
     form.requestSubmit()
-    expect(window.fetch).not.toHaveBeenCalled()
+    expect(window.fetch).toHaveBeenCalledTimes(startupRequests)
     input.value = '  Check the build.  '
     form.requestSubmit()
     await vi.waitFor(() => expect(log.textContent).toContain('Nora: <Done & verified>'))

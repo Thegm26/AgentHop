@@ -1,5 +1,6 @@
 import frames from './nora-frames.mjs';
-import { FRAMES_PER_BEAT, GESTURES } from './nora-motion.mjs';
+import { noraPixelRatio } from './nora-resolution.mjs';
+import { FRAMES_PER_BEAT, GESTURES, STAGE_HALF_HEIGHT, STAGE_MIN_HALF_WIDTH, WORK_FRAMES } from './nora-motion.mjs';
 
 export async function createNoraFallback(schedule) {
   const {size, columns, sheets} = frames;
@@ -63,10 +64,10 @@ export async function createNoraFallback(schedule) {
   return {
     canvas,
     resize(width, height) {
-      const ratio = Math.min(window.devicePixelRatio || 1, 1.75);
+      const ratio = noraPixelRatio(width, height, window.devicePixelRatio || 1);
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
-      side = Math.min(canvas.height, canvas.width * 1.55 / 1.36);
+      side = Math.min(canvas.height, canvas.width * STAGE_HALF_HEIGHT / STAGE_MIN_HALF_WIDTH);
       left = (canvas.width - side) / 2;
       top = (canvas.height - side) / 2;
       if (paintedSheet) drawFrame();
@@ -78,8 +79,9 @@ export async function createNoraFallback(schedule) {
       }
       const sheet = images.get(state);
       if (sheet?.failed) return null;
-      if (!sheet?.atlas) return false;
-      const index = GESTURES.indexOf(gesture) * FRAMES_PER_BEAT + Math.floor(progress * FRAMES_PER_BEAT);
+      if (!sheet?.atlas) return paintedSheet?.state === 'working' && state !== 'working' ? null : false;
+      const index = state === 'working' ? Math.floor(progress * WORK_FRAMES)
+        : GESTURES.indexOf(gesture) * FRAMES_PER_BEAT + Math.floor(progress * FRAMES_PER_BEAT);
       if (paintedSheet === sheet && paintedFrame === index && paintedInput === input) return true;
       paintedSheet = sheet;
       paintedFrame = index;

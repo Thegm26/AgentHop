@@ -14,7 +14,7 @@
 <body>
   <main class="agenthop-home">
     <header class="board-header">
-      <button id="mobile-session-back" type="button">All sessions</button>
+      <button id="mobile-session-back" type="button">Back to workspace</button>
       <button id="mobile-chat-actions" type="button" aria-expanded="false" aria-controls="board-actions">Actions</button>
       <h1 id="sessions-heading">Codex sessions</h1>
       <a id="open-nora" href="/agenthop/?view=nora" target="AgentHopNora">Open Nora</a>
@@ -102,7 +102,7 @@
         <summary>Work reports</summary>
         <ul id="nora-work-history-list"></ul>
       </details>
-      <details id="nora-studio" class="nora-studio">
+      <details id="nora-studio" class="nora-studio" hidden>
         <summary>Shape workshop <span id="nora-shape-count"></span></summary>
         <div class="nora-studio-tools">
           <label>Shape <select id="nora-shape"></select></label>
@@ -121,6 +121,24 @@
         <p id="nora-studio-status" role="status">Ask Nora to draw in the shape workshop, or add shapes yourself.</p>
       </details>
     </div>
+    <aside class="nora-sidebar" aria-label="Codex accounts and open sessions">
+      <details id="nora-usage" open>
+        <summary>Codex account usage</summary>
+        <div class="nora-usage-toolbar">
+          <p id="nora-usage-status" role="status"></p>
+          <button id="nora-usage-refresh" type="button">Refresh usage</button>
+        </div>
+        <ul id="nora-usage-accounts" role="list" aria-label="Codex accounts" tabindex="0"></ul>
+      </details>
+      <section id="nora-open-sessions" aria-labelledby="nora-open-sessions-heading">
+        <header>
+          <h2 id="nora-open-sessions-heading">Open sessions</h2>
+          <button id="nora-open-sessions-refresh" type="button" aria-label="Refresh open sessions">Refresh</button>
+        </header>
+        <p id="nora-open-sessions-status" role="status">Loading open sessions…</p>
+        <ul id="nora-open-sessions-list" role="list" aria-label="Open sessions" hidden></ul>
+      </section>
+    </aside>
     <div id="nora-visual" hidden>
       <section id="call-sessions" aria-labelledby="call-sessions-title" hidden>
         <div class="call-sessions-heading">

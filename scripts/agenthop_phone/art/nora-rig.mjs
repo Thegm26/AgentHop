@@ -5,7 +5,6 @@ const STYLE = {
   idle: {head: .72, hands: .56, body: .78},
   listening: {head: .85, hands: .44, body: .63},
   speaking: {head: .92, hands: .96, body: .78},
-  working: {head: .72, hands: .78, body: .64},
 };
 
 const JOINTS = ['Seat', 'Body', 'Head', 'Antenna', 'MittL', 'MittR', 'EyeL', 'EyeR', 'Mouth'];
@@ -50,7 +49,8 @@ export function createNoraRig(root, mixer, actions) {
       previousState = state;
     }
 
-    const index = GESTURES.indexOf(gesture);
+    const working = state === 'working';
+    const index = working ? 0 : GESTURES.indexOf(gesture);
     const names = CLIPS[state];
     const action = actions.get(names[index % names.length]);
     if (base !== action) {
@@ -58,9 +58,10 @@ export function createNoraRig(root, mixer, actions) {
       base = action.reset().play();
     }
     const crest = Math.min(progress, 1 - progress);
-    const weight = MathUtils.smoothstep(crest, 0, .24);
+    const weight = working ? 1 : MathUtils.smoothstep(crest, 0, .24);
     const offset = (index % 3) * .58;
-    base.time = (offset + progress * BEAT_SECONDS[state]) % base.getClip().duration;
+    const duration = base.getClip().duration;
+    base.time = working ? progress * duration : (offset + progress * BEAT_SECONDS[state]) % duration;
     base.setEffectiveWeight(weight);
     anchor.setEffectiveWeight(1 - weight);
     mixer.update(0);
@@ -71,10 +72,10 @@ export function createNoraRig(root, mixer, actions) {
 
     const pulse = Math.sin(Math.PI * progress) ** 2;
     const wave = Math.sin(2 * Math.PI * progress);
-    const {head: headStyle, hands, body: bodyStyle} = STYLE[state];
+    const {head: headStyle, hands, body: bodyStyle} = STYLE[state] ?? STYLE.idle;
     const headAngle = MathUtils.degToRad(14) * headStyle;
     const handAngle = MathUtils.degToRad(26) * hands;
-    switch (gesture) {
+    switch (working ? undefined : gesture) {
       case 'tilt-left':
         head.rotateZ(headAngle * pulse);
         head.rotateY(-headAngle * .35 * pulse);

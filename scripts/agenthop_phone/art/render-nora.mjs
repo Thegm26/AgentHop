@@ -2,17 +2,20 @@ import { MathUtils } from 'three';
 import { createNoraScene } from './nora-scene.mjs';
 import { createChoreography, noraMotion } from './nora-motion.mjs';
 import { createNoraFallback } from './nora-fallback.mjs';
+import { noraPixelRatio } from './nora-resolution.mjs';
 
 async function createLivePuppet(canvas) {
   const scene = await createNoraScene(canvas, new URL('./nora.glb', import.meta.url).href);
   let level = 0;
   return {
-    resize: scene.resize,
+    resize(width, height) {
+      scene.resize(width, height, noraPixelRatio(width, height, window.devicePixelRatio || 1));
+    },
     resetMotion: scene.rig.reset,
     paint(motion, input, delta, reduced) {
       level = reduced ? input : MathUtils.damp(level, input, 11, delta);
       scene.rig.pose(motion, delta, reduced);
-      scene.paint(motion.state, level, !reduced);
+      scene.paint(motion.state, level, !reduced, reduced ? undefined : delta);
       return true;
     },
   };
@@ -64,6 +67,14 @@ export async function renderNora(panel) {
     schedule();
   }
 
+  function watchPixelRatio() {
+    const density = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    density.addEventListener('change', () => {
+      watchPixelRatio();
+      resize();
+    }, {once: true});
+  }
+
   function show(next, nextCanvas) {
     if (canvas) canvas.hidden = true;
     poster.hidden = false;
@@ -96,6 +107,7 @@ export async function renderNora(panel) {
   visibility.observe(stage, {attributes: true, attributeFilter: ['data-offscreen']});
   document.addEventListener('visibilitychange', schedule);
   new ResizeObserver(resize).observe(stage);
+  watchPixelRatio();
 
   let live;
   try {

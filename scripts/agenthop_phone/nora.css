@@ -53,6 +53,86 @@
   pointer-events: none;
 }
 .nora-window { --nora-muted: #b7c9d0; }
+.nora-sidebar {
+  min-width: 0;
+  margin-top: 1.25rem;
+  padding: .8rem 1rem;
+  background: #18232b;
+  border: 1px solid #40545c;
+  border-radius: .75rem;
+}
+#nora-usage { margin: 0; }
+#nora-usage summary { font-weight: 650; }
+.nora-usage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  padding-bottom: .65rem;
+  color: var(--nora-muted);
+  font-size: .9rem;
+}
+#nora-usage-accounts { list-style: none; margin: 0; padding: 0 .25rem 0 0; max-block-size: 15rem; overflow: auto; }
+#nora-usage-accounts > li { border-top: 1px solid #40545c; padding: .65rem 0; overflow-wrap: anywhere; }
+.nora-usage-selected { margin-inline-start: .55rem; color: #a9e3d5; font-size: .85rem; }
+.nora-usage-note { color: var(--nora-muted); font-size: .875rem; }
+.nora-usage-limits {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .35rem 1rem;
+  margin-top: .2rem;
+  font-size: .9rem;
+}
+.nora-usage-limits div { display: block; padding: 0; }
+.nora-usage-limits dt { display: inline; }
+.nora-usage-limits dd { display: inline; margin-inline-start: .45rem; text-align: start; }
+.nora-usage-limits small { display: block; color: var(--nora-muted); }
+#nora-open-sessions {
+  border-top: 1px solid #40545c;
+  border-bottom: 0;
+  padding: .75rem 0 0;
+}
+#nora-open-sessions h2 { margin: 0; }
+#nora-open-sessions-refresh { font-size: .9rem; }
+#nora-open-sessions-refresh[aria-disabled="true"] { opacity: .65; cursor: default; }
+#nora-open-sessions-status { color: var(--nora-muted); font-size: .875rem; }
+#nora-open-sessions-status:empty { display: none; }
+#nora-open-sessions-list {
+  max-block-size: 15rem;
+  overflow: auto;
+  list-style: none;
+  margin: .35rem 0 0;
+  padding: 0 .25rem;
+}
+#nora-open-sessions-list li + li { border-top: 1px solid #40545c; }
+#nora-open-sessions-list a {
+  display: block;
+  margin: 0;
+  padding: .65rem .25rem;
+  overflow-wrap: anywhere;
+  min-height: 44px;
+}
+@media (min-width: 46rem) {
+  .nora-window:not([hidden]), .nora-window:has(#nora-visual:not([hidden])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(19rem, 38vw, 29rem);
+    gap: 1.25rem;
+    align-items: start;
+  }
+  .nora-window .call-interaction { grid-column: 1; min-width: 0; }
+  .nora-window .nora-sidebar {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    margin-top: 0;
+    position: sticky;
+    top: 1rem;
+  }
+  .nora-window .call-identity { max-width: 15rem; }
+  .nora-window .call-avatar { height: 15rem; }
+  .nora-window #nora-visual { grid-column: 1; margin-top: 0; }
+}
+#nora-open-sessions-list a:focus-visible { outline-offset: -2px; }
 #nora-work-history-list { margin: 0; padding-inline-start: 1.35rem; }
 #nora-work-history-list li { margin-bottom: .4rem; overflow-wrap: anywhere; }
 #nora-work-history-list a { display: inline; margin: 0; }

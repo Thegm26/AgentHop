@@ -1,3 +1,6 @@
+export const STAGE_HALF_HEIGHT = 1.71;
+export const STAGE_MIN_HALF_WIDTH = 1.36;
+
 export const CLIPS = {
   idle: ['Idle', 'Idle Curious'],
   listening: ['Listening'],
@@ -10,8 +13,10 @@ export const GESTURES = [
   'left-mitt', 'right-mitt', 'antenna-flick', 'stretch',
 ];
 
-export const BEAT_SECONDS = {idle: 1.65, listening: 1.32, speaking: 1.08, working: 1.42};
+export const BEAT_SECONDS = {idle: 1.65, listening: 1.32, speaking: 1.08};
 export const FRAMES_PER_BEAT = 17;
+export const WORK_SECONDS = 149 / 30; // Blender frames 1–150 at 30 fps.
+export const WORK_FRAMES = 120;
 
 export const VARIATIONS = [];
 for (const first of GESTURES) {
@@ -50,10 +55,11 @@ export function createChoreography(random = Math.random) {
     if (state !== next) {
       state = next;
       elapsed = 0;
-      nextVariation(state);
+      if (state !== 'working') nextVariation(state);
     } else {
       elapsed += delta;
     }
+    if (state === 'working') return {state, progress: (elapsed % WORK_SECONDS) / WORK_SECONDS};
     const duration = BEAT_SECONDS[state];
     while (elapsed >= duration * variation.length) {
       elapsed -= duration * variation.length;
@@ -66,8 +72,7 @@ export function createChoreography(random = Math.random) {
 
 export function noraMotion(panel) {
   const {callState, noraPose, micState} = panel.dataset;
-  const working = noraPose === 'working' || (callState === 'pending' && ['live', 'muted'].includes(micState));
-  const state = working ? 'working' : Object.hasOwn(CLIPS, callState) ? callState : 'idle';
+  const state = noraPose === 'working' ? 'working' : Object.hasOwn(BEAT_SECONDS, callState) ? callState : 'idle';
   const input = state === 'listening' && micState === 'live'
     ? Number(panel.style.getPropertyValue('--mic-level')) || 0 : 0;
   return {state, input};

@@ -174,6 +174,7 @@
       else slot.frame.contentWindow.location.replace(url);
     }
     slot.frame.hidden = false;
+    if (row.id === linkedId && !mobilePane) showMobilePane(slot.pane);
   }
 
   function open(slot, row, options) {
@@ -667,6 +668,7 @@
       $("usage-status").textContent = `Selected ${result.account}.`;
       const draft = panes.find(slot => !slot.id);
       draft?.frame.contentWindow?.postMessage({type: "agenthop-account-changed"}, location.origin);
+      try { localStorage.setItem("agenthop.account.changed", JSON.stringify([result.account, Date.now()])); } catch { /* Nora also checks the server. */ }
     } catch (error) {
       $("usage-status").textContent = error.message;
     } finally {
@@ -750,8 +752,7 @@
       slot.frame.hidden = false;
       render();
     }
-    if (mobile.matches) showMobilePane(slot.pane);
-    else slot.pane.scrollIntoView({block: "nearest"});
+    showMobilePane(slot.pane);
     slot.frame.focus({preventScroll: true});
   });
   $("mobile-session-back").addEventListener("click", () => {
