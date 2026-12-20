@@ -9,6 +9,7 @@
   <script type="module" src="/agenthop/call.mjs"></script>
   <link rel="stylesheet" href="/agenthop/nora.css">
   <script type="module" src="/agenthop/nora-studio.mjs"></script>
+  <script type="module" src="/agenthop/nora-loader.mjs"></script>
 </head>
 <body>
   <main class="agenthop-home">
@@ -73,24 +74,8 @@
         </div>
       </div>
       <div class="call-avatar" aria-hidden="true">
-        <div class="call-puppet">
-          <div class="puppet-rig">
-            <div class="puppet-leg puppet-left"></div>
-            <div class="puppet-leg puppet-right"></div>
-            <div class="puppet-arm puppet-left"></div>
-            <div class="puppet-arm puppet-right"></div>
-            <div class="puppet-body"></div>
-            <div class="puppet-head">
-              <div class="puppet-antenna"></div>
-              <div class="nora-ear nora-ear-left"></div>
-              <div class="nora-ear nora-ear-right"></div>
-              <div class="puppet-face">
-                <div class="puppet-eyes"></div>
-                <div class="puppet-mouth"></div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <img class="nora-portrait" src="/agenthop/nora-poster.png" loading="lazy" alt="">
+        <canvas class="nora-model" hidden></canvas>
         <div class="nora-signal"><i></i><i></i><i></i></div>
       </div>
     </header>

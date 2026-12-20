@@ -10,24 +10,20 @@
   position: relative;
   overflow: clip;
   border-color: #3a5557;
-  background: radial-gradient(ellipse at 50% 40%, #345558, #203238 62%, #18262c);
+  background: radial-gradient(ellipse at 50% 43%, #294640, #1c2c32 78%);
 }
-.nora-window .call-puppet {
-  --puppet-shell: linear-gradient(150deg, #bfebd6, #8fc5b7 58%, #6ea69d);
-  --puppet-joint: #5a8d83;
+.nora-window[data-call-state="listening"] .call-avatar {
+  background: radial-gradient(ellipse at 50% 43%, #31544a, #1c2c32 78%);
 }
-.nora-ear {
-  position: absolute;
-  z-index: -1;
-  top: 1.22em;
-  width: .52em;
-  height: 1.1em;
-  border-radius: .55em;
-  background: linear-gradient(160deg, #ffc0aa, #ca918a);
+.nora-portrait, .nora-fallback, .nora-model {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+  pointer-events: none;
 }
-.nora-ear-left { left: -.32em; transform: rotate(-12deg); }
-.nora-ear-right { right: -.32em; transform: rotate(12deg); }
-.nora-window .puppet-head { isolation: isolate; }
 .nora-signal {
   position: absolute;
   inset: auto 0 .37rem;
@@ -46,11 +42,7 @@
 [data-nora-pose="working"] .nora-signal i:nth-child(2) { animation-delay: 65ms; }
 [data-nora-pose="working"] .nora-signal i:nth-child(3) { animation-delay: 130ms; }
 :is([data-nora-pose="pending"], [data-nora-handoff]) .nora-signal { color: #ffd597; }
-[data-nora-pose="pending"] .puppet-head { transform: rotate(-8deg) translateY(.1em); }
-[data-nora-pose="pending"] .puppet-eyes { translate: 0 -.18em; scale: 1 .74; }
 [data-nora-pose="pending"] #call-status { color: #ffd597; }
-[data-call-state="answering"] .puppet-arm.puppet-left { --arm-angle: 48deg; }
-[data-call-state="answering"] .puppet-head { transform: rotate(-4deg) translateY(-.1em); }
 :is([data-puppet-paused], .call-avatar[data-offscreen]) .nora-signal,
 :is([data-puppet-paused], .call-avatar[data-offscreen]) .nora-signal i { animation-play-state: paused; }
 @keyframes nora-work { from { opacity: .2; } to { opacity: 1; } }

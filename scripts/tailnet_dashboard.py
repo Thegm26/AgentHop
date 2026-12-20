@@ -46,6 +46,8 @@ PHONE_FILES = {
     "/phone.js": "phone.js", "/sessions.js": "sessions.js",
     "/call.mjs": "call.mjs", "/call-mic.mjs": "call-mic.mjs",
     "/nora.css": "nora.css", "/nora-studio.mjs": "nora-studio.mjs",
+    "/nora-loader.mjs": "nora-loader.mjs", "/nora-render.mjs": "art/nora-render.bundle.mjs",
+    "/nora.glb": "art/nora.glb", "/nora-poster.png": "art/nora-poster.png",
 }
 TERMINAL_FILES = {
     "/codex": "codex.html",
