@@ -174,7 +174,10 @@
       else slot.frame.contentWindow.location.replace(url);
     }
     slot.frame.hidden = false;
-    if (row.id === linkedId && !mobilePane) showMobilePane(slot.pane);
+    if (row.id === linkedId && !mobilePane) {
+      showMobilePane(slot.pane);
+      if (!mobile.matches) slot.pane.scrollIntoView?.({block: "nearest"});
+    }
   }
 
   function open(slot, row, options) {
@@ -752,7 +755,8 @@
       slot.frame.hidden = false;
       render();
     }
-    showMobilePane(slot.pane);
+    if (mobile.matches) showMobilePane(slot.pane);
+    else slot.pane.scrollIntoView({block: "nearest"});
     slot.frame.focus({preventScroll: true});
   });
   $("mobile-session-back").addEventListener("click", () => {

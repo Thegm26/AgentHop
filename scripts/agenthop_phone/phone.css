@@ -237,9 +237,6 @@ svg.call-puppet {
 .switch-status { order: 3; }
 #sessions-status { margin: 0; }
 #mobile-session-list, #mobile-session-back, #mobile-chat-actions { display: none; }
-.agenthop-home #session-workspace { grid-template-columns: minmax(0, 1fr); }
-.agenthop-home #session-workspace .session-pane:not(.mobile-selected-pane) { display: none; }
-.agenthop-home[data-mobile-chat] #mobile-session-back { display: inline-block; }
 .session-note { color: #b7c9d0; margin: .75rem 0 .45rem; font-size: .875rem; }
 #terminals code { display: block; }
 @media (max-width: 66rem) {
@@ -249,7 +246,7 @@ svg.call-puppet {
 @media (max-width: 44rem), (max-width: 66rem) and (max-height: 32rem) and (pointer: coarse) {
   .agenthop-home { padding-inline: .75rem; }
   #session-workspace { display: none; }
-  #mobile-session-list { display: none; margin: 0; padding: 0; list-style: none; }
+  #mobile-session-list { display: block; margin: 0; padding: 0; list-style: none; }
   #mobile-session-list li { border-top: 1px solid #40545c; }
   .mobile-session-item { display: flex; gap: .65rem; align-items: flex-start; justify-content: space-between; width: 100%; padding: .8rem .35rem; background: transparent; border: 0; text-align: start; }
   .mobile-session-item:hover { background: #202e36; }
