@@ -23,10 +23,11 @@ from agenthop.api import app as dashboard
 from agenthop.desktop import account_enabled, expected_unblock_at, sorted_accounts
 from agenthop.service import recommend_account
 from browser_terminal import bridge
+import nora_scene
 from codex_chat import ChatError, IO_ERRORS, RpcError, THREAD_ID, archive_chat, chat, is_chat_archived
 from desktop_controls import desktop_controls
 from live_terminals import live_terminals
-import nora_scene
+import nora_work
 from phone_terminal import resume, revision, terminal
 from session_control import control
 from session_overview import overview
@@ -58,7 +59,7 @@ TERMINAL_FILES = {
     "/codex/addon-fit.mjs": "node_modules/@xterm/addon-fit/lib/addon-fit.mjs",
 }
 CHAT_FILES = {"/chat": "chat.html", "/chat/chat.css": "chat.css", "/chat/chat.mjs": "chat.mjs"}
-CHAT_ROUTE = re.compile(r"/chat/api/threads(?:/([0-9a-f-]{36})(?:/(send|stop|run-queue|delete|archive|unarchive))?|/(stop))?")
+CHAT_ROUTE = re.compile(r"/chat/api/threads(?:/([0-9a-f-]{36})(?:/(send|stop|run-queue|delete|archive|unarchive|voice-reply))?|/(stop))?")
 USAGE_LOCK = asyncio.Lock()
 usage_refreshed = -300.0
 
@@ -197,6 +198,8 @@ async def app(scope, receive, send):
             response = JSONResponse({"detail": "Voice playback is unavailable on the laptop."}, status_code=503)
     elif method == "GET" and path == "/chat/api/model":
         response = await chat_response(Request(scope, receive), None, "model")
+    elif method in {"GET", "POST"} and path == "/chat/api/nora-work":
+        response = await chat_response(Request(scope, receive), None, "nora-work")
     elif match := CHAT_ROUTE.fullmatch(path):
         thread_id, action, draft_action = match.groups()
         response = await chat_response(Request(scope, receive), thread_id, action or draft_action)
@@ -328,10 +331,35 @@ async def chat_payload(request, *, allow_empty=False):
 async def chat_response(request, thread_id, action):
     headers = {"Cache-Control": "no-store"}
     try:
-        if request.method == "GET" and action == "model":
+        if action == "nora-work":
+            scope = request.headers.get("x-agenthop-nora", "")
+            if not THREAD_ID.fullmatch(scope):
+                raise ChatError("Invalid Nora call ID.", 400)
+            if request.method == "GET":
+                result = {"reports": await nora_work.reports(scope)}
+            else:
+                data = await chat_payload(request)
+                report = data.get("id")
+                if type(report) is not int or not 0 < report < 2**63:
+                    raise ChatError("Invalid Nora report ID.", 400)
+                await run_in_threadpool(nora_work.acknowledge, scope, report)
+                result = {"ok": True}
+        elif request.method == "GET" and action == "model":
             result = await chat.draft_model()
         elif request.method == "GET" and not thread_id and not action:
             result = {"threads": await chat.roster()}
+        elif request.method in {"GET", "POST"} and action == "voice-reply":
+            request_id = request.query_params.get("requestId", "")
+            if not THREAD_ID.fullmatch(request_id):
+                raise ChatError("Invalid message ID.", 400)
+            if request.method == "POST":
+                control.voice_playback(thread_id, request_id)
+                result = {"ok": True}
+            else:
+                reply = await control.voice_reply(thread_id, request_id,
+                    final=request.query_params.get("phase") == "final",
+                    queued=request.query_params.get("queued") == "true")
+                result = reply if isinstance(reply, dict) else {"text": reply}
         elif request.method == "GET" and not action:
             cursor = request.query_params.get("cursor")
             if cursor and len(cursor) > 4000:
@@ -351,6 +379,11 @@ async def chat_response(request, thread_id, action):
                 raise ChatError("Invalid message ID.", 400)
             if data.get("voice") is True:
                 options = {"worker": True} if not thread_id and data.get("worker") is True else {}
+                scope = request.headers.get("x-agenthop-nora")
+                if scope is not None:
+                    if not THREAD_ID.fullmatch(scope):
+                        raise ChatError("Invalid Nora call ID.", 400)
+                    options["nora_scope"] = scope
                 result = await control.submit(thread_id, message, request_id, voice=True, **options)
             else:
                 result = await control.submit(thread_id, message, request_id)

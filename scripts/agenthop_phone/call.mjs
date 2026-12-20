@@ -1,23 +1,33 @@
 const toggle = document.getElementById('call-toggle');
 const panel = document.getElementById('call-panel');
-const messageForm = document.getElementById('nora-message');
-const messageInput = document.getElementById('nora-text');
 const status = document.getElementById('call-status');
 const micStatus = document.getElementById('call-mic-status');
 const mute = document.getElementById('call-mute');
 const interrupt = document.getElementById('call-interrupt');
 const chat = document.getElementById('call-chat');
-const you = document.getElementById('call-you');
-const reply = document.getElementById('call-reply');
-const progress = document.getElementById('call-progress');
-const handoffs = document.getElementById('call-handoffs');
+const composer = document.getElementById('nora-composer');
+const messageInput = document.getElementById('nora-message');
+const messages = document.getElementById('nora-messages');
+const drawingError = document.getElementById('nora-drawing-error');
+const workResult = document.getElementById('call-work-result');
+const workMessage = document.getElementById('call-work-message');
+const workLink = document.getElementById('call-work-link');
+const workHistory = document.getElementById('nora-work-history');
+const workHistoryList = document.getElementById('nora-work-history-list');
+const visual = document.getElementById('nora-visual');
+const drawingView = document.getElementById('nora-drawing');
 const sessionView = document.getElementById('call-sessions');
 const sessionMessage = document.getElementById('call-sessions-message');
-const sessionCounts = document.getElementById('call-session-counts');
-const sessionStatuses = {running: 'Running', waiting: 'Waiting', open: 'Open', error: 'Error', unlinked: 'Unlinked'};
+const sessionList = document.getElementById('call-session-list');
+const sessionStatuses = {running: 'Running', waiting: 'Waiting', open: 'Idle', error: 'Error', unlinked: 'Unlinked'};
 const threads = '/agenthop/chat/api/threads';
-const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Coordinate Codex sessions from Masterview. When I give you a clear new, independent work request, start a separate Codex session with the task and return to the call as soon as the handoff is confirmed. Treat discussion and follow-ups as part of this call. Send to or stop an existing session only when I ask. Reply in short, natural, plain speech. Ask a short question if my intent or target is unclear. My first utterance follows.\n\n';
+const workReports = '/agenthop/chat/api/nora-work';
+const opening = 'We are on a voice call in AgentHop Masterview. Your name is Nora. Give a short direct answer to my current utterance. When evidence or action is needed, speak one short, specific commentary sentence before using tools and follow up with the verified result. My first utterance follows.\n\n';
+const textOpening = 'You are Nora in AgentHop Masterview. Give a short direct answer. When evidence or action is needed, write one short, specific commentary sentence before using tools and follow up with the verified result. My first message follows.\n\n';
 const threadKey = 'agenthop.nora.thread';
+const workKey = 'agenthop.nora.work';
+const workHistoryKey = 'agenthop.nora.work.history';
+const workPollInterval = 1500;
 const pauseFrames = 45;
 const trailingFrames = 10;
 const voiceThreshold = 32768 * .012;
@@ -26,6 +36,9 @@ const pausedAudio = 'Browser audio is paused. Restart the call to try again.';
 let call;
 let noraThread;
 let micLevel = 0;
+let workScope;
+let lastReport = 0;
+let recentWork = [];
 
 function restoreThread() {
   let previous;
@@ -63,6 +76,33 @@ function rememberThread(id) {
   showThread(id);
 }
 
+function saveReportCursor() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      window[storage].setItem(workKey, workScope + ':' + lastReport);
+      return;
+    } catch { /* Keep the cursor in memory when storage is blocked. */ }
+  }
+}
+
+function restoreReports() {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try {
+      const [scope, cursor] = (window[storage].getItem(workKey) || '').split(':');
+      if (!scope) continue;
+      if (!workScope || scope === workScope) {
+        workScope = scope;
+        lastReport = Math.max(lastReport, Number(cursor) || 0);
+      }
+      break;
+    } catch { /* Storage may be blocked. */ }
+  }
+  if (!workScope) {
+    workScope = crypto.randomUUID();
+    saveReportCursor();
+  }
+}
+
 function showLevel(level) {
   if (level === micLevel) return;
   micLevel = level;
@@ -70,9 +110,14 @@ function showLevel(level) {
 }
 
 function showState(state, message) {
-  panel.dataset.callState = state;
-  panel.dataset.noraPose = state === 'thinking' ? 'working' : state === 'speaking' ? 'answering' : state;
+  panel.dataset.callState = state === 'working' ? 'thinking' : state;
+  panel.dataset.noraPose = state === 'speaking' ? 'answering' : state;
   if (status.textContent !== message) status.textContent = message;
+}
+
+function showTurnState(current, state, message) {
+  current.turnState = {state, message};
+  showState(state, message);
 }
 
 function showMic(state) {
@@ -86,6 +131,39 @@ function show(element, text) {
   element.hidden = !text;
 }
 
+function addMessage(author, text) {
+  const entry = document.createElement('p');
+  const name = document.createElement('strong');
+  name.textContent = author + ': ';
+  entry.append(name, text);
+  messages.hidden = false;
+  messages.append(entry);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function isTyped(current, captureId) {
+  return captureId !== undefined && captureId === current.textCapture;
+}
+
+function respond(current, text, captureId, options) {
+  if (isTyped(current, captureId) || !current.audio) {
+    addMessage('Nora', text);
+    if (!options?.onStart) listen(current);
+    return Promise.resolve();
+  }
+  return speak(current, text, options);
+}
+
+function showVisual(view) {
+  sessionView.hidden = view !== sessionView;
+  drawingView.hidden = view !== drawingView;
+  visual.hidden = !view;
+}
+
+function hideSessionVisual() {
+  if (!sessionView.hidden) showVisual();
+}
+
 function resetSpeech(current) {
   current.frames = [];
   current.voiced = 0;
@@ -96,11 +174,10 @@ function finish(message = 'Call ended.') {
   if (!call) return;
   const current = call;
   call = undefined;
-  panel.removeAttribute('data-nora-handoff');
   current.abort.abort();
-  if (current.sessionLookup) sessionView.hidden = true;
+  clearTimeout(current.workPoll);
+  if (current.sessionLookup) hideSessionVisual();
   closeVoice(current);
-  show(progress, '');
   showState('idle', message);
 }
 
@@ -125,7 +202,7 @@ function endVoice(current, message = 'Call ended.') {
     return;
   }
   closeVoice(current);
-  if (!current.latest && !current.pending && !current.launches) listen(current, message);
+  if (!current.latest && !current.pending && !current.launches && !current.sessionLookup) listen(current, message);
 }
 
 function listen(current, message = 'Listening…') {
@@ -158,12 +235,14 @@ async function bounded(signal, milliseconds, message, operation) {
   }
 }
 
-function request(current, path, options = {}) {
+function request(current, path, {signal = current.abort.signal, ...options} = {}) {
   const transcription = path.endsWith('/transcribe');
+  const replyWait = path.includes('/voice-reply?');
   const message = options.method === 'POST' && !transcription
     ? 'Delivery timed out. Check AgentHop before repeating the request.'
     : 'AgentHop did not respond in time.';
-  return bounded(current.abort.signal, transcription ? 35_000 : 12_000, message, async signal => {
+  const timeout = transcription ? 35_000 : replyWait ? 28_000 : 12_000;
+  return bounded(signal, timeout, message, async signal => {
     const response = await fetch(path, {...options, signal, cache: 'no-store'});
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
@@ -205,7 +284,7 @@ function stopSpeaking(current) {
 
 function speechChunks(text) {
   const spoken = Array.from(text).slice(0, 800).join('');
-  if (spoken.length < 140 || !Intl.Segmenter || spoken.includes('`') || spoken.includes('](') || /https?:\/\//i.test(spoken)) return [spoken];
+  if (spoken.length < 80 || !Intl.Segmenter || spoken.includes('`') || spoken.includes('](') || /https?:\/\//i.test(spoken)) return [spoken];
   const chunks = [];
   let chunk = '';
   for (const {segment} of new Intl.Segmenter('en', {granularity: 'sentence'}).segment(spoken)) {
@@ -245,7 +324,7 @@ function prepareSpeech(current, speech, text) {
   return prepared;
 }
 
-async function playSpeech(current, speech, buffer) {
+async function playSpeech(current, speech, buffer, onStart) {
   const {audio} = current;
   const {signal} = speech.abort;
   if (audio.state !== 'running') {
@@ -279,6 +358,7 @@ async function playSpeech(current, speech, buffer) {
       playback.connect(audio.destination);
       playback.onended = () => done();
       playback.start();
+      onStart?.();
       signal.addEventListener('abort', stop, {once: true});
       audio.addEventListener('statechange', checkAudio);
       showState('speaking', 'Speaking…');
@@ -288,26 +368,16 @@ async function playSpeech(current, speech, buffer) {
   });
 }
 
-function isTyped(current, captureId) {
-  return captureId !== undefined && captureId === current.textCapture;
-}
-
-function respond(current, text, captureId) {
-  if (isTyped(current, captureId) || !current.audio) {
-    show(reply, 'Nora: ' + text);
-    listen(current);
+async function speak(current, text, {workUpdate = false, onStart} = {}) {
+  if (!current.audio) {
+    showState('answering', 'Reply ready');
     return;
   }
-  void speak(current, text);
-}
-
-async function speak(current, text) {
   stopSpeaking(current);
   const speech = {abort: new AbortController()};
   current.speech = speech;
-  show(reply, 'Nora: ' + text);
   interrupt.hidden = false;
-  const chunks = speechChunks(text);
+  const chunks = workUpdate ? [text] : speechChunks(text);
   let message = 'Listening…';
   try {
     let prepared = prepareSpeech(current, speech, chunks[0]);
@@ -315,46 +385,55 @@ async function speak(current, text) {
       if (!prepared.ready) showState('thinking', index ? 'Preparing the next part…' : 'Preparing spoken reply…');
       const audio = await prepared.audio;
       if (current.speech !== speech) return;
-      const playing = playSpeech(current, speech, audio);
+      const playing = playSpeech(current, speech, audio, onStart);
       if (index + 1 < chunks.length) prepared = prepareSpeech(current, speech, chunks[index + 1]);
       await playing;
       if (current.speech !== speech) return;
+      if (!workUpdate && index + 1 < chunks.length) {
+        await deliverWorkReport(current, speech);
+        if (current.speech !== speech) return;
+      }
     }
   } catch (error) {
-    message = (error.message || 'Voice playback unavailable.') + ' Reply shown below.';
+    message = error.message || 'Voice playback unavailable.';
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
-  if (current.latest && message === 'Listening…') showState('thinking', 'Working…');
+  if (current.latest && current.turnState && message === 'Listening…') {
+    showState(current.turnState.state, current.turnState.message);
+  }
   else listen(current, message);
+  if (!workUpdate) void deliverWorkReport(current).catch(() => {});
 }
 
-async function waitForReply(current, requestId, sentText) {
+async function pollReply(current, requestId, sentText, signal) {
   const expires = Date.now() + 30_000;
-  const watching = () => call === current && current.latest === requestId;
+  const watching = () => !signal.aborted && call === current && current.latest === requestId;
   let failures = 0;
   while (watching() && Date.now() < expires) {
     let page;
     try {
-      page = await request(current, threads + '/' + current.thread);
+      page = await request(current, threads + '/' + current.thread, {signal});
       if (!watching()) return;
       failures = 0;
     } catch (error) {
       if (!watching()) return;
       if (!(error instanceof TypeError || error.status === 408 || error.status === 429 || error.status >= 500) || ++failures > 3) throw error;
-      if (!current.pending) showState('thinking', 'Reconnecting to the call…');
+      if (!current.pending) showTurnState(current, 'thinking', 'Reconnecting to the call…');
       await new Promise(resolve => setTimeout(resolve, 750 * failures));
       continue;
     }
-    if (page.turn_error) throw new Error(page.turn_error);
+    if (page.turn_error) throw new Error('Nora couldn’t finish that request. See conversation history for details.');
     if (page.state === 'systemError' || page.read_only) throw new Error('The call chat is unavailable.');
     if (!current.pending && !current.speech) {
       if (page.flags.includes('waitingOnApproval') || page.flags.includes('waitingOnUserInput')) {
-        showState('pending', 'Nora needs input in the call chat.');
+        showTurnState(current, 'pending', 'Nora needs input in conversation history.');
       } else if (page.queue?.some(item => item.id === requestId || item.text === sentText)) {
-        showState('pending', 'Queued…');
+        showTurnState(current, 'pending', 'Queued…');
+      } else if (page.state === 'active' || page.refining) {
+        showTurnState(current, 'working', 'Working…');
       } else {
-        showState('thinking', 'Working…');
+        showTurnState(current, 'pending', 'Waiting for reply…');
       }
     }
     const start = page.items.findLastIndex(item =>
@@ -368,37 +447,79 @@ async function waitForReply(current, requestId, sentText) {
       if (final?.text) return final.text;
       if (page.state !== 'active' && !page.refining && last?.text && !last.phase) return last.text;
       // Thread status and history are read separately. An idle snapshot can precede the final item.
-      if (!current.pending) {
-        const activity = items.findLast(item => item.status === 'inProgress');
-        const detail = {commandExecution: 'Running a command…', fileChange: 'Editing files…'}[activity?.kind];
-        show(progress, [last?.text, detail].filter(Boolean).join('\n'));
-      }
     }
     await new Promise(resolve => setTimeout(resolve, 850));
   }
   if (watching()) throw new Error('Nora has not answered yet. Check conversation history for updates.');
 }
 
+function startOpening(current, text, captureId) {
+  let release;
+  const started = new Promise(resolve => { release = resolve; });
+  const finished = respond(current, text, captureId, {onStart: release}).finally(release);
+  return {started, finished};
+}
+
+async function waitForReply(current, requestId, sentText, receipt, captureId) {
+  const path = threads + '/' + current.thread + '/voice-reply?requestId=' + requestId;
+  const isCurrent = () => call === current && current.utteranceId === captureId && current.latest === requestId;
+  if (receipt.turn || receipt.queued) {
+    const opening = await request(current, path + (receipt.queued ? '&queued=true' : '')).catch(() => null);
+    if (opening?.opening && opening.text) {
+      // Suppressing an older reply still releases the tool waiting on its opening.
+      const speech = isCurrent() && (isTyped(current, captureId) ||
+        (current.captureId === captureId && current.voiced < minVoiceFrames))
+        ? startOpening(current, opening.text, captureId) : null;
+      await speech?.started;
+      await request(current, path, {method: 'POST'});
+      if (!isCurrent()) return;
+      const final = await request(current, path + '&phase=final').catch(() => null);
+      await speech?.finished;
+      if (final?.text) return final.text;
+    } else if (opening?.text) {
+      return opening.text;
+    }
+  }
+  if (!isCurrent()) return;
+  current.replyWatch?.abort();
+  const watch = new AbortController();
+  current.replyWatch = watch;
+  const cancel = () => watch.abort();
+  current.abort.signal.addEventListener('abort', cancel, {once: true});
+  try {
+    return await pollReply(current, requestId, sentText, watch.signal);
+  } finally {
+    watch.abort();
+    current.abort.signal.removeEventListener('abort', cancel);
+    if (current.replyWatch === watch) current.replyWatch = null;
+  }
+}
+
 function captureSpeech(current) {
+  if (current.voiced < minVoiceFrames) {
+    resetSpeech(current);
+    return;
+  }
   const end = current.frames.length - Math.max(0, current.quiet - trailingFrames);
   const body = wav(current.frames.slice(0, end), current.audio.sampleRate);
   const captureId = ++current.captureId;
-  if (current.sessionLookup) sessionView.hidden = true;
+  const capturedAt = performance.now();
+  if (current.sessionLookup) hideSessionVisual();
   resetSpeech(current);
   current.pending++;
   current.transcriptions = current.transcriptions.then(async () => {
     try {
-      if (call !== current || captureId < current.textCapture) return;
-      showState('thinking', 'Transcribing…');
+      if (call !== current) return;
+      if (captureId > current.presenceId) showState('thinking', 'Transcribing…');
       const {text} = await request(current, '/agenthop/chat/api/transcribe', {method: 'POST', body});
       if (call !== current || captureId < current.textCapture) return;
       if (!text) {
-        if (!current.latest) listen(current);
+        if (captureId > current.presenceId && !current.latest) listen(current);
         return;
       }
-      submitMessage(current, text, captureId);
+      submitMessage(current, text, captureId, capturedAt);
     } catch (error) {
-      if (call === current && !(captureId < current.textCapture)) listen(current, error.message + ' Speak again to retry.');
+      if (call === current && captureId > current.presenceId) listen(current, error.message + ' Speak again to retry.');
     } finally {
       current.pending--;
       deliverReply(current);
@@ -406,33 +527,66 @@ function captureSpeech(current) {
   });
 }
 
-function submitMessage(current, text, captureId) {
-  current.utteranceId = captureId;
-  deliverReply(current);
-  show(you, 'You: ' + text);
-  if (/^nora[.!?\s]*$/i.test(text.trim())) {
-    respond(current, 'I’m here. Go ahead.', captureId);
+function presenceReply(text) {
+  const phrase = text.toLowerCase().replace(/[,.!?]+/g, ' ').trim().replace(/\s+/g, ' ');
+  if (/^(?:nora|(?:hello|hi|hey)(?: nora)?)$/.test(phrase)) return 'I’m here. Go ahead.';
+  const question = phrase.replace(/^(?:(?:hello|hi|hey)(?: nora)?|nora) /, '').replace(/ nora$/, '');
+  if (/^(?:are you (?:still )?(?:here|there)|you (?:still )?(?:here|there)|can you hear me)$/.test(question)) {
+    return 'Yes, I’m here.';
+  }
+}
+
+function submitMessage(current, text, captureId, capturedAt) {
+  const foreground = captureId > current.presenceId;
+  const drawingPending = Boolean(current.drawingRequest);
+  if (foreground) {
+    current.utteranceId = captureId;
+    current.latest = null;
+    current.drawingRequest = null;
+    current.replyWatch?.abort();
+    show(drawingError, '');
+  }
+  const presence = presenceReply(text);
+  if (presence) {
+    if (!foreground) return;
+    current.presenceId = captureId;
+    void respond(current, presence, captureId);
     return;
   }
-  const sessionQuery = sessionStatusRequest(text);
+  const sessionQuery = sessionStatusRequest(text, current.lastSessionQuery);
+  if (foreground) current.lastSessionQuery = sessionQuery?.filter;
   if (sessionQuery) {
-    void showSessionOverview(current, captureId, sessionQuery);
+    if (foreground) {
+      current.presenceId = captureId;
+      void showSessionOverview(current, captureId, sessionQuery);
+    }
     return;
   }
   const tasks = separateTasks(text);
   if (tasks.length) {
-    if (current.latest) showState('thinking', 'Working…');
-    else listen(current);
-    if (tasks.length === 1) void startSeparateWork(current, tasks[0], captureId);
-    else void launchBatch(current, tasks, captureId);
+    if (foreground) {
+      current.presenceId = captureId;
+      void handOffWork(current, tasks, captureId);
+    }
     return;
   }
-  const drawing = {text, prompt: ''};
-  panel.dispatchEvent(new CustomEvent('nora:drawing-request', {detail: drawing}));
+  const surface = /\bshape (?:workshop|scene)\b/i.test(text) ? 'workshop' : 'drawing';
+  const drawing = {text, prompt: '', capturedAt, pending: drawingPending, surface};
+  if (foreground) {
+    panel.dispatchEvent(new CustomEvent('nora:' + surface + '-request', {detail: drawing}));
+    if (drawing.localStatus) {
+      current.readyReply = null;
+      if (isTyped(current, captureId)) addMessage('Nora', drawing.localStatus);
+      listen(current, drawing.localStatus);
+      return drawing.cleared;
+    }
+    if (drawing.prompt) current.drawingRequest = drawing;
+  }
   current.pending++;
   current.outgoing = current.outgoing.then(async () => {
     try {
-      if (call === current) await sendSpeech(current, drawing.prompt || text, captureId, Boolean(drawing.prompt));
+      if (call !== current || (drawing.prompt && current.drawingRequest !== drawing)) return;
+      await sendMessage(current, drawing.prompt || text, captureId, drawing.prompt ? drawing : null);
     } finally {
       current.pending--;
       deliverReply(current);
@@ -440,82 +594,109 @@ function submitMessage(current, text, captureId) {
   });
 }
 
-function sessionStatusRequest(text) {
-  const command = text.toLowerCase().trim().replace(/^(?:(?:hey nora|nora|please)[,\s]+)+/, '')
+function sessionStatusRequest(text, previousQuery) {
+  const command = text.toLowerCase().trim().replace(/^(?:(?:hey nora|nora|please|no|actually|i meant)[,\s]+)+/, '')
     .replace(/[.!?]+$/, '').replace(/,? please$/, '').replace(/(?: in master\s?view| right now)+$/, '')
-    .replace(/^(?:(?:can|could) you )?(?:show|tell) me /, '');
-  const count = command.match(/^how many (?:work )?(?:(running|waiting|open|active) )?(?:codex )?sessions?(?: (?:do (?:i|we) have|are(?: there| we)?))?(?: (running|waiting|open|active))?$/);
-  if (count) return count[1] || count[2] || 'all';
-  const subject = command.replace(/^(?:show |give me |what(?:'s| is) (?:the )?status of )/, '')
+    .replace(/^(?:can|could) you /, '').replace(/^(?:show|tell) me (?=how many )/, '');
+  const question = command.replace(/,? and (?:draw|show)(?: me)? them here$/, '');
+  const drawCount = question !== command;
+  // Accept the observed transcription of this exact session-count question.
+  if (question === 'how many decisions do you have') return {filter: 'all', visual: drawCount};
+  const count = question.match(/^how many (?:(running|waiting|idle|open|active) )?(?:work |codex )?sessions?(?: (?:do (?:i|we|you) have|are(?: there| we)?))?(?: (running|waiting|idle|open|active))?$/);
+  if (count) {
+    const state = count[1] || count[2];
+    return {filter: {idle: 'open', running: 'running', waiting: 'waiting'}[state] || 'all', visual: drawCount};
+  }
+  const subject = command.replace(/^(?:draw |show(?: me)? |give me |what(?:'s| is) (?:the )?status of )/, '')
+    .replace(/(?: (?:as|with) (?:colored )?circles| here| in (?:this|your) window)+$/, '')
     .replace(/^(?:a view of )?(?:my |our |the )?/, '');
-  if (/^(?:work |codex )?session (?:count|status|overview)$/.test(subject) ||
-      /^(?:active |work |codex )?sessions$/.test(subject)) return 'all';
+  if (subject === 'them' && previousQuery && /^(?:draw|show)\b/.test(command)) {
+    return {filter: previousQuery, visual: true};
+  }
+  const statusRequest = /^(?:work |codex )?session (?:count|status|overview)$/.test(subject);
+  if (statusRequest || /^(?:active |open )?(?:work |codex )?sessions$/.test(subject)) {
+    const visual = /^draw\b|\b(?:view|circles)\b/.test(command) || (!statusRequest && /^show\b/.test(command));
+    return {filter: 'all', visual};
+  }
   return null;
 }
 
-function renderSessionOverview(message, counts) {
-  sessionCounts.replaceChildren();
-  for (const [state, label] of Object.entries(sessionStatuses)) {
-    if (!counts || (state === 'unlinked' && !counts[state])) continue;
-    const row = document.createElement('div');
-    const name = document.createElement('dt');
-    const value = document.createElement('dd');
+function renderSessionOverview(message, sessions = []) {
+  const items = sessions.map(({title, state}) => {
+    const row = document.createElement('li');
+    const dot = document.createElement('span');
+    const name = document.createElement('span');
+    const label = document.createElement('span');
     row.dataset.state = state;
-    name.textContent = label;
-    value.textContent = counts[state];
-    row.append(name, value);
-    sessionCounts.append(row);
-  }
-  sessionCounts.hidden = !counts;
-  sessionView.hidden = false;
+    dot.className = 'call-session-circle';
+    dot.setAttribute('aria-hidden', 'true');
+    name.className = 'call-session-name';
+    name.textContent = title;
+    label.className = 'call-session-state';
+    label.textContent = sessionStatuses[state];
+    row.append(dot, name, label);
+    return row;
+  });
+  sessionList.replaceChildren(...items);
+  sessionList.hidden = !items.length;
+  showVisual(sessionView);
   sessionMessage.textContent = message;
 }
 
-async function showSessionOverview(current, captureId, query) {
+async function showSessionOverview(current, captureId, {filter, visual}) {
   current.sessionLookup = captureId;
-  current.pending++;
-  showState('thinking', 'Checking work sessions…');
-  renderSessionOverview('Checking Masterview…');
-  const latest = () => call === current && current.captureId === captureId;
-  let spoken;
+  const latest = () => call === current && current.utteranceId === captureId;
+  const question = {running: 'which sessions are running', waiting: 'which sessions are waiting',
+    open: 'which sessions are open', error: 'which sessions have errors', unlinked: 'which terminals are unlinked'};
+  const opening = startOpening(current, 'I’ll check ' + (question[filter] || 'the work sessions in Masterview') + '.', captureId);
   try {
-    // Let an in-flight call creation publish its private thread ID before counting.
-    await current.outgoing;
-    if (!latest()) return;
-    const {threads: rows, unlinked_terminals: terminals = []} = await request(current, '/agenthop/api/session-overview');
-    if (!latest()) return;
-    const privateThreads = new Set([current.thread, restoreThread()]);
-    let dismissed = [];
+    let spoken;
     try {
-      const saved = JSON.parse(window.localStorage.getItem('agenthop.dismissed-unsaved-chats'));
-      if (Array.isArray(saved)) dismissed = saved;
-    } catch { /* Masterview storage is optional. */ }
-    const counts = {running: 0, waiting: 0, open: 0, error: 0, unlinked: 0};
-    const active = new Set();
-    for (const row of rows) {
-      if (privateThreads.has(row.id) || row.archived || row.archived_in_agenthop || row.parent || row.is_agent ||
-          row.empty_failed_chat || dismissed.includes(row.id) || !Object.hasOwn(counts, row.state)) continue;
-      active.add(row.id);
-      counts[row.state]++;
+      await opening.started;
+      // Let an in-flight call creation publish its private thread ID before counting.
+      if (!current.thread) await current.outgoing;
+      if (!latest()) return;
+      const {threads: rows, unlinked_terminals: terminals = []} = await request(current, '/agenthop/api/session-overview');
+      if (!latest()) return;
+      const privateThreads = new Set([current.thread, restoreThread()]);
+      let dismissed = [];
+      try {
+        const saved = JSON.parse(window.localStorage.getItem('agenthop.dismissed-unsaved-chats'));
+        if (Array.isArray(saved)) dismissed = saved;
+      } catch { /* Masterview storage is optional. */ }
+      const counts = {running: 0, waiting: 0, open: 0, error: 0, unlinked: 0};
+      const active = new Map();
+      for (const row of rows) {
+        if (privateThreads.has(row.id) || row.archived || row.archived_in_agenthop || row.parent || row.is_agent ||
+            row.empty_failed_chat || dismissed.includes(row.id) || !Object.hasOwn(counts, row.state)) continue;
+        active.set(row.id, {title: row.title?.trim() || 'Untitled conversation', state: row.state});
+      }
+      const sessions = [...active.values()];
+      for (const {pid, tty, last_requested_thread: hint} of terminals) {
+        if (hint && (privateThreads.has(hint) || active.has(hint))) continue;
+        sessions.push({title: tty ? `Codex terminal · ${tty}` : `Codex terminal ${pid}`, state: 'unlinked'});
+      }
+      for (const {state} of sessions) counts[state]++;
+      const total = sessions.length;
+      if (visual) {
+        const shown = filter === 'all' ? sessions : sessions.filter(session => session.state === filter);
+        const message = shown.length ? `${shown.length} in Masterview`
+          : total ? 'No matching work sessions in Masterview.' : 'No work sessions in Masterview.';
+        renderSessionOverview(message, shown);
+      }
+      spoken = !total ? 'There are no work sessions in Masterview.'
+        : Object.hasOwn(counts, filter) ? `${counts[filter]} ${counts[filter] === 1 ? 'session is' : 'sessions are'} ${sessionStatuses[filter].toLowerCase()}.`
+        : `${total} work ${total === 1 ? 'session' : 'sessions'}. ${counts.running} running, ${counts.waiting} waiting.`;
+    } catch {
+      if (!latest()) return;
+      spoken = 'I couldn’t read the work sessions in Masterview.';
+      if (visual) renderSessionOverview('Masterview unavailable. Ask again to retry.');
     }
-    for (const {last_requested_thread: hint} of terminals) {
-      if (!hint || (!privateThreads.has(hint) && !active.has(hint))) counts.unlinked++;
-    }
-    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
-    renderSessionOverview(total ? `${total} in Masterview` : 'No work sessions in Masterview.', total ? counts : null);
-    spoken = !total ? 'There are no work sessions in Masterview.'
-      : Object.hasOwn(counts, query) ? `${counts[query]} ${counts[query] === 1 ? 'session is' : 'sessions are'} ${query}.`
-      : `${total} work ${total === 1 ? 'session' : 'sessions'}. ${counts.running} running, ${counts.waiting} waiting.`;
-  } catch {
-    if (!latest()) return;
-    spoken = 'I couldn’t read the work sessions in Masterview.';
-    renderSessionOverview('Masterview unavailable. Ask again to retry.');
+    await opening.finished;
+    if (latest() && (!current.voiced || isTyped(current, captureId))) void respond(current, spoken, captureId);
   } finally {
     if (current.sessionLookup === captureId) current.sessionLookup = null;
-    current.pending--;
   }
-  if (!current.voiced && !current.speech) respond(current, spoken, captureId);
-  else show(reply, 'Nora: ' + spoken);
 }
 
 function separateTasks(text) {
@@ -531,61 +712,160 @@ function separateTasks(text) {
 
 function postVoice(current, path, text, requestId, worker = false) {
   return request(current, path, {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope},
     body: JSON.stringify({text, requestId, voice: true, ...(worker ? {worker} : {})}),
   });
 }
 
-async function launchBatch(current, tasks, captureId) {
-  let confirmed = 0;
-  for (const task of tasks) {
-    if (call !== current) return;
-    if (await startSeparateWork(current, task, captureId, true)) confirmed++;
-  }
-  if (call === current) announceHandoff(current, `Confirmed ${confirmed} of ${tasks.length} session requests.`, captureId);
-}
-
-async function startSeparateWork(current, task, captureId, batch = false) {
+async function handOffWork(current, tasks, captureId) {
+  const purpose = tasks[0].replace(/[.!?]+$/, '').split(/[,;.!?]/, 1)[0].split(/\s+/).slice(0, 9).join(' ');
+  const opening = startOpening(current, tasks.length === 1
+    ? 'I’ll ask a separate Codex session to ' + purpose + '.'
+    : 'I’ll request separate Codex sessions for those ' + tasks.length + ' tasks.', captureId);
   current.launches++;
-  panel.toggleAttribute('data-nora-handoff', true);
-  const item = document.createElement('li');
-  item.textContent = 'Starting a separate session…';
-  handoffs.hidden = false;
-  handoffs.prepend(item);
   try {
-    const result = await postVoice(current, threads, 'Work on this request here as a separate task.\n\n' + task,
-      crypto.randomUUID(), true);
+    await opening.started;
     if (call !== current) return;
-    if (!result.id) {
-      item.textContent = result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.';
-      if (!batch) announceHandoff(current, item.textContent, captureId);
-      return;
+    if (tasks.length === 1) {
+      await startSeparateWork(current, tasks[0], captureId, opening.finished);
+    } else {
+      let confirmed = 0;
+      for (const task of tasks) {
+        if (call !== current) return;
+        if (await startSeparateWork(current, task, captureId)) confirmed++;
+      }
+      await opening.finished;
+      if (call === current) announceHandoff(current, `Confirmed ${confirmed} of ${tasks.length} session requests.`, captureId);
     }
-    const link = document.createElement('a');
-    link.href = '/agenthop/?session=' + encodeURIComponent(result.id);
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.textContent = task;
-    const [label, confirmation] = result.turn ? ['Started', 'I started a separate Codex session.']
-      : result.queued ? ['Queued', 'The task is queued in a separate Codex session.']
-      : ['Submitted', 'I submitted the task to a separate Codex session.'];
-    item.replaceChildren(label + ' · ', link);
-    if (!batch) announceHandoff(current, confirmation, captureId);
-    return true;
-  } catch (error) {
-    if (call !== current) return;
-    item.textContent = 'Session start could not be confirmed. ' + error.message;
-    if (!batch) announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId);
   } finally {
     current.launches--;
-    if (call === current) panel.toggleAttribute('data-nora-handoff', Boolean(current.launches));
+    void deliverWorkReport(current).catch(() => {});
   }
 }
 
-function announceHandoff(current, text, captureId) {
-  if (current.captureId !== captureId) return;
-  if (current.speech || current.pending || current.voiced) show(reply, 'Nora: ' + text);
-  else respond(current, text, captureId);
+async function startSeparateWork(current, task, captureId, openingFinished) {
+  try {
+    const result = await postVoice(current, threads, task, crypto.randomUUID(), true);
+    if (call !== current) return;
+    if (openingFinished) await openingFinished;
+    if (call !== current) return;
+    if (!result.id) {
+      if (openingFinished) announceHandoff(current, result.cancelled ? 'Session start cancelled.' : 'Session start could not be confirmed.', captureId, !result.cancelled);
+      return;
+    }
+    const confirmation = result.turn ? 'I started a separate Codex session.'
+      : result.queued ? 'The task is queued in a separate Codex session.'
+      : 'I submitted the task to a separate Codex session.';
+    if (openingFinished) announceHandoff(current, confirmation, captureId);
+    return true;
+  } catch {
+    if (call !== current) return;
+    if (openingFinished) await openingFinished;
+    if (openingFinished && call === current) announceHandoff(current, 'I couldn’t confirm the session started. Check AgentHop before repeating the request.', captureId, true);
+  }
+}
+
+function canPresentReport(current, speech) {
+  return call === current && (current.mic || !current.audio) && !current.pending && !current.voiced &&
+    !current.latest && !current.launches && !current.sessionLookup && (current.speech || undefined) === speech;
+}
+
+function showWorkResult(thread, text = '') {
+  show(workMessage, text);
+  workLink.hidden = false;
+  workLink.dataset.thread = thread;
+  workLink.href = '/agenthop/?session=' + encodeURIComponent(thread);
+  workResult.hidden = false;
+}
+
+function restoreWorkHistory(report) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(workHistoryKey));
+    if (saved?.scope === workScope && Array.isArray(saved.reports)) recentWork = saved.reports;
+  } catch { /* Keep the result visible when storage is blocked. */ }
+  if (report) {
+    recentWork = [report, ...recentWork.filter(item => item.id !== report.id)].slice(0, 30);
+    try { localStorage.setItem(workHistoryKey, JSON.stringify({scope: workScope, reports: recentWork})); }
+    catch { /* The active window can still display the history. */ }
+  }
+  const entries = recentWork.map(({thread, label, text}) => {
+    const item = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = '/agenthop/?session=' + encodeURIComponent(thread);
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = label;
+    item.append(link, ' — ' + text);
+    return item;
+  });
+  workHistoryList.replaceChildren(...entries);
+  workHistory.hidden = !entries.length;
+}
+
+async function deliverWorkReport(current, speech) {
+  if (!current.workReports?.length || !canPresentReport(current, speech)) return;
+  const present = async () => {
+    if (!canPresentReport(current, speech)) return;
+    restoreReports();
+    const headers = {'Content-Type': 'application/json', 'X-AgentHop-Nora': workScope};
+    for (const report of current.workReports) {
+      const {id, thread, text} = report;
+      const isNew = id > lastReport;
+      if (isNew) {
+        showWorkResult(thread, text);
+        restoreWorkHistory(report);
+        if (speech) {
+          try {
+            const audio = await prepareSpeech(current, speech, text).audio;
+            if (current.speech === speech) await playSpeech(current, speech, audio);
+          } catch (error) {
+            showState('speaking', error.message || 'Voice playback unavailable.');
+          }
+        } else {
+          await respond(current, text, current.utteranceId, {workUpdate: true});
+        }
+        // A closed call leaves the report pending for the next call.
+        if (call !== current) return;
+        lastReport = id;
+        saveReportCursor();
+      }
+      void request(current, workReports, {method: 'POST', headers, body: JSON.stringify({id})}).catch(() => {});
+      current.workReports = current.workReports.filter(update => update.id !== id);
+      if (isNew) break;
+    }
+  };
+  if (navigator.locks) {
+    await navigator.locks.request(workKey, {ifAvailable: true}, lock => lock && present());
+  } else {
+    await present();
+  }
+}
+
+async function watchWork(current) {
+  if (call !== current || current.workPolling) return;
+  clearTimeout(current.workPoll);
+  current.workPolling = true;
+  try {
+    const headers = {'X-AgentHop-Nora': workScope};
+    const {reports} = await request(current, workReports, {headers});
+    current.workReports = reports;
+    void deliverWorkReport(current).catch(() => {});
+  } catch {
+    // Retry independently of capture and playback.
+  } finally {
+    current.workPolling = false;
+    if (call === current) current.workPoll = setTimeout(() => void watchWork(current), workPollInterval);
+  }
+}
+
+function announceHandoff(current, text, captureId, failed = false) {
+  if (failed) {
+    show(workMessage, text);
+    workLink.hidden = true;
+    delete workLink.dataset.thread;
+    workResult.hidden = false;
+  }
+  if (current.captureId === captureId && !current.speech && !current.voiced) void respond(current, text, captureId);
 }
 
 function deliverReply(current) {
@@ -597,57 +877,73 @@ function deliverReply(current) {
     return;
   }
   // Give an in-progress capture time to become a transcript before letting it supersede a reply.
-  if (current.pending || (!isTyped(current, ready.captureId) && current.voiced >= minVoiceFrames)) return;
+  if (current.pending || current.voiced >= minVoiceFrames) return;
   current.readyReply = null;
   current.latest = null;
   let {answer} = ready;
   if (ready.drawing) {
-    const result = {answer};
-    panel.dispatchEvent(new CustomEvent('nora:drawing-answer', {detail: result}));
+    if (current.drawingRequest !== ready.drawing) return;
+    current.drawingRequest = null;
+    const result = {answer, capturedAt: ready.drawing.capturedAt};
+    panel.dispatchEvent(new CustomEvent('nora:' + ready.drawing.surface + '-answer', {detail: result}));
     answer = result.answer;
   }
-  respond(current, answer, ready.captureId);
+  if (ready.interrupted) {
+    listen(current);
+  } else {
+    void respond(current, answer, ready.captureId);
+  }
 }
 
-async function playReply(current, requestId, sentText, captureId, drawing) {
+async function playReply(current, requestId, sentText, receipt, confirmation, captureId, drawing) {
   try {
-    const answer = await waitForReply(current, requestId, sentText);
+    const answer = await waitForReply(current, requestId, sentText, receipt, captureId);
+    const interrupted = confirmation && !await confirmation;
     if (!answer || call !== current || current.latest !== requestId) return;
-    show(progress, '');
-    current.readyReply = {answer, requestId, captureId, drawing};
+    current.readyReply = {answer, requestId, captureId, interrupted, drawing};
     deliverReply(current);
   } catch (error) {
     if (call === current && current.latest === requestId) {
       current.latest = null;
-      show(progress, '');
       listen(current, error.message);
     }
   }
 }
 
-async function sendSpeech(current, text, captureId, drawing) {
+async function sendMessage(current, text, captureId, drawing) {
+  const foreground = () => captureId === current.utteranceId;
   try {
-    showState('pending', 'Sending to Nora…');
+    if (foreground()) showState('pending', 'Sending to Nora…');
     const requestId = crypto.randomUUID();
-    const instructions = isTyped(current, captureId)
-      ? 'You are Nora in AgentHop Masterview. Answer the message directly and report verified results for any work you hand off. My first message follows.\n\n'
-      : opening;
-    const sentText = current.thread ? text : instructions + text;
+    const typed = isTyped(current, captureId);
+    const sentText = current.thread ? text : (typed ? textOpening : opening) + text;
     const result = await postVoice(current, threads + (current.thread ? '/' + current.thread + '/send' : ''),
       sentText, requestId);
     if (call !== current) return;
     if (result.cancelled) {
-      listen(current);
+      if (foreground()) listen(current);
       return;
     }
-    if (!current.thread) {
+    if (result.id && result.id !== current.thread) {
       current.thread = result.id;
       rememberThread(current.thread);
     }
+    if (!foreground()) {
+      if (drawing) return;
+      // Drain an older opening so its authorized work can continue silently.
+      void waitForReply(current, requestId, sentText, result, captureId).catch(() => {});
+      return;
+    }
     current.latest = requestId;
-    show(progress, '');
-    showState(result.queued ? 'pending' : 'thinking', result.queued ? 'Queued…' : 'Working…');
-    void playReply(current, requestId, sentText, captureId, drawing);
+    showTurnState(current, result.queued ? 'pending' : 'working', result.queued ? 'Queued…' : 'Working…');
+    let confirmation;
+    const correction = /^(?:nora[, ]+)?(?:correction\b|(?:no[, .]+)?i meant\b|make that\b)/i.test(text.trim());
+    if (correction && (result.steered || result.queued) && captureId === current.captureId && !current.voiced && !current.speech) {
+      const notice = result.steered ? 'I sent the correction to the active turn.' : 'The correction is queued.';
+      if (typed) addMessage('Nora', notice);
+      else confirmation = speak(current, notice);
+    }
+    void playReply(current, requestId, sentText, result, confirmation, captureId, drawing);
   } catch (error) {
     if (call !== current) return;
     if (error.status === 404 && current.thread) {
@@ -656,15 +952,15 @@ async function sendSpeech(current, text, captureId, drawing) {
       if (saved && saved !== current.thread) {
         current.thread = saved;
         showThread(saved);
-        listen(current, 'Saved conversation restored. ' + (isTyped(current, captureId) ? 'Send your message again to continue.' : 'Speak again to continue.'));
+        if (foreground()) listen(current, 'Saved conversation restored. ' + (isTyped(current, captureId) ? 'Send your message again to continue.' : 'Speak again to continue.'));
         return;
       }
       current.thread = undefined;
       rememberThread(undefined);
-      listen(current, 'Previous conversation unavailable. ' + (isTyped(current, captureId) ? 'Send your message again to start fresh.' : 'Speak again to start fresh.'));
+      if (foreground()) listen(current, 'Previous conversation unavailable. ' + (isTyped(current, captureId) ? 'Send your message again to start fresh.' : 'Speak again to start fresh.'));
       return;
     }
-    listen(current, error.message);
+    if (foreground()) listen(current, error.message);
   }
 }
 
@@ -687,15 +983,16 @@ function onFrame(current, frame) {
     current.frames.shift();
   }
   if (current.quiet < pauseFrames && current.frames.length < current.maxFrames) return;
-  if (current.voiced >= minVoiceFrames) captureSpeech(current);
-  else resetSpeech(current);
+  captureSpeech(current);
 }
 
 function createConversation() {
   noraThread = restoreThread();
-  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0,
+  restoreReports();
+  const current = {abort: new AbortController(), thread: noraThread, outgoing: Promise.resolve(), captureId: 0, presenceId: 0,
     transcriptions: Promise.resolve(), pending: 0, launches: 0, voiced: 0};
   call = current;
+  current.workPoll = setTimeout(() => void watchWork(current), workPollInterval);
   return current;
 }
 
@@ -712,10 +1009,8 @@ async function start() {
   mute.hidden = false;
   mute.disabled = true;
   showThread(current.thread);
-  show(you, '');
-  show(reply, '');
-  show(progress, '');
-  sessionView.hidden = true;
+  show(drawingError, '');
+  hideSessionVisual();
   showState('pending', 'Waiting for microphone…');
   let audio;
   const starting = () => call === current && current.audio === audio;
@@ -736,8 +1031,9 @@ async function start() {
     await current.audio.audioWorklet.addModule('/agenthop/call-mic.mjs');
     if (!starting()) return;
     current.mic = new AudioWorkletNode(current.audio, 'call-mic');
-    current.mic.port.onmessage = event => {
-      if (starting()) onFrame(current, event.data);
+    current.micGeneration = 0;
+    current.mic.port.onmessage = ({data: {frame, generation}}) => {
+      if (starting() && generation === current.micGeneration) onFrame(current, frame);
     };
     current.audio.createMediaStreamSource(stream).connect(current.mic);
     current.mic.connect(current.audio.destination);
@@ -753,13 +1049,202 @@ async function start() {
   }
 }
 
+const primitives = ['rectangle', 'rounded rectangle', 'circle', 'ellipse', 'triangle', 'line', 'diamond', 'pentagon', 'hexagon', 'star', 'heart'];
+const drawingColors = new Map([
+  ['blue', '#3667bd'], ['green', '#2e8053'], ['red', '#c53f45'], ['orange', '#dc782c'],
+  ['purple', '#8054af'], ['pink', '#d65790'], ['yellow', '#e7bf36'], ['black', '#20242a'],
+  ['white', '#ffffff'], ['grey', '#65707a'], ['gray', '#65707a'],
+]);
+const svgNS = 'http://www.w3.org/2000/svg';
+
+function svg(tag, attributes) {
+  const node = document.createElementNS(svgNS, tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+function shapeNode({type, x, y, w, h, color, angle = 0}) {
+  const group = svg('g', {transform: `translate(${x} ${y}) rotate(${angle}) scale(${w / 100} ${h / 100})`, fill: color});
+  const paths = {
+    triangle: 'M0 -50 50 50 -50 50Z',
+    diamond: 'M0 -50 50 0 0 50 -50 0Z',
+    pentagon: 'M0 -50 50 -12 32 50 -32 50 -50 -12Z',
+    hexagon: 'M-25 -50 25 -50 50 0 25 50 -25 50 -50 0Z',
+    star: 'M0 -50 13 -15 50 -14 22 10 32 50 0 27 -32 50 -22 10 -50 -14 -13 -15Z',
+    heart: 'M0 50 C-12 37 -50 11 -50 -18 C-50 -54 -14 -59 0 -29 C14 -59 50 -54 50 -18 C50 11 12 37 0 50Z',
+  };
+  if (type === 'ellipse' || type === 'circle') {
+    group.append(svg('ellipse', {rx: 50, ry: type === 'circle' ? 50 * w / h : 50}));
+  } else if (type === 'line') {
+    group.setAttribute('transform', `translate(${x} ${y}) rotate(${angle})`);
+    group.append(svg('line', {x1: -w / 2, x2: w / 2, stroke: color, 'stroke-width': h, 'stroke-linecap': 'round'}));
+  } else if (paths[type]) {
+    group.append(svg('path', {d: paths[type]}));
+  } else {
+    group.append(svg('rect', {x: -50, y: -50, width: 100, height: 100, rx: type === 'rounded rectangle' ? 20 : 0}));
+  }
+  return group;
+}
+
+function parseScene(data) {
+  if (data?.version !== 1 || !Array.isArray(data.shapes) || data.shapes.length > 48) throw new Error('Invalid scene.');
+  const limit = (value, min, max) => Number.isFinite(value) && value >= min && value <= max;
+  const shapes = data.shapes.map(({type, x, y, w, h, color, angle = 0}) => {
+    if (!primitives.includes(type) || typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color) ||
+        !limit(x, 0, 480) || !limit(y, 0, 320) || !limit(w, 1, 480) ||
+        !limit(h, 1, 320) || !limit(angle, -360, 360)) throw new Error('Invalid shape.');
+    return {type, x, y, w, h, color, angle};
+  });
+  const {labels = [], caption = ''} = data;
+  if (!Array.isArray(labels) || labels.length > 12 || typeof caption !== 'string' || caption.length > 160) {
+    throw new Error('Invalid annotations.');
+  }
+  const annotations = labels.map(({text, x, y}) => {
+    if (typeof text !== 'string' || !text.trim() || text.length > 48 ||
+        !limit(x, 0, 480) || !limit(y, 0, 320)) throw new Error('Invalid label.');
+    return {text: text.trim(), x, y};
+  });
+  return {version: 1, shapes, labels: annotations, caption: caption.trim()};
+}
+
+function mountDrawingResults(panel) {
+  const canvas = document.getElementById('nora-canvas');
+  const empty = {version: 1, shapes: [], labels: [], caption: ''};
+  let scene = empty;
+
+  function render(next) {
+    scene = next;
+    if (!scene.shapes.length) return;
+    const labels = scene.labels.map(({text, x, y}) => {
+      const label = svg('text', {x, y, 'text-anchor': 'middle', 'font-size': 18, fill: '#17292d'});
+      label.textContent = text;
+      return label;
+    });
+    canvas.replaceChildren(...scene.shapes.map(shapeNode), ...labels);
+    canvas.setAttribute('aria-label', [scene.caption || 'Nora’s drawing', ...scene.labels.map(label => label.text)].join('. '));
+    showVisual(drawingView);
+  }
+
+  function displayDrawing(data, capturedAt) {
+    const next = parseScene(data);
+    if (!next.shapes.length) throw new Error('Empty drawing.');
+    render(next);
+    performance.measure?.('nora-drawing-render', {start: capturedAt});
+  }
+
+  function clearDrawing() {
+    scene = empty;
+    canvas.replaceChildren();
+    canvas.setAttribute('aria-label', 'Nora’s drawing');
+    if (!drawingView.hidden) showVisual();
+    show(drawingError, '');
+  }
+
+  clearDrawing();
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) clearDrawing();
+  });
+
+  panel.addEventListener('nora:drawing-request', ({detail}) => {
+    const command = detail.text.trim().replace(/^(?:(?:hey nora|nora|please|can you|could you|would you|no|actually|yes|now|i meant|i want you to|i would like you to)[,.\s]+)*/i, '');
+    const visible = !drawingView.hidden;
+    const simpleCommand = command.toLowerCase().replace(/\s+/g, ' ').replace(/[.!?]+$/, '')
+      .replace(/,? please$/, '').replace(/ (?:right now|now)$/, '');
+    const removal = simpleCommand.match(/^(?:clear|erase|remove|delete|hide|dismiss|scrape off|wipe off|take down|get rid of) (.+)$/) ||
+      simpleCommand.match(/^(?:scrape|wipe|take) (.+) (?:off|down)(?: (?:the |this |your )?(?:canvas|screen|window))?$/);
+    const target = removal?.[1].replace(/ (?:from|off) (?:the |this |your )?(?:canvas|screen|window)$/, '')
+      .replace(/^(?:(?:the|that|this|your|current) )+/, '');
+    const drawingTarget = /^(?:drawing|diagram|image|picture|sketch|illustration|canvas)$/;
+    const namedTarget = target?.match(/^(.+) (?:drawing|diagram|image|picture|sketch|illustration)$/);
+    const description = [scene.caption, ...scene.labels.map(label => label.text)].join(' ').toLowerCase();
+    const namedDrawing = namedTarget && namedTarget[1].split(' ').every(word => description.includes(word));
+    if (target && (drawingTarget.test(target) || namedDrawing ||
+        (/^(?:it|this|that)$/.test(target) && (visible || (detail.pending && sessionView.hidden))))) {
+      const start = performance.now();
+      clearDrawing();
+      detail.cleared = true;
+      detail.localStatus = 'Drawing cleared.';
+      performance.measure?.('nora-drawing-clear', {start});
+      performance.measure?.('nora-drawing-clear-from-capture', {start: detail.capturedAt});
+      return;
+    }
+    // Handle unambiguous single shapes and their color changes without a model turn.
+    const simpleShape = simpleCommand.match(/^(?:(?:draw|sketch|make|create|show)(?: me)?|(?:replace|swap) (?:it|the (?:drawing|diagram|image|picture)) (?:with|for)) (?:a |an )?(\w+) (circle|square|rectangle|rounded rectangle|ellipse|triangle|diamond|pentagon|hexagon|star|heart)$/);
+    const recolor = visible && scene.shapes.length === 1 && scene.labels.length === 0 &&
+      simpleCommand.match(/^(?:make|(?:re)?color|(?:re)?colour|paint) (?:it|the shape) (\w+)$/);
+    const colorName = simpleShape?.[1] || recolor?.[1];
+    const color = drawingColors.get(colorName);
+    if (color) {
+      const shape = simpleShape?.[2];
+      const next = shape ? {version: 1, caption: `${colorName} ${shape}`, shapes: [{
+        type: shape === 'square' ? 'rectangle' : shape, x: 240, y: 160, w: 140,
+        h: /rectangle|ellipse/.test(shape) ? 92 : 140, color,
+      }]} : {...scene, shapes: [{...scene.shapes[0], color}]};
+      if (recolor && !simpleShape) {
+        const type = scene.shapes[0].type;
+        const name = type === 'rectangle' && scene.shapes[0].w === scene.shapes[0].h ? 'square' : type;
+        const previousColor = scene.caption.split(' ')[0];
+        if (drawingColors.has(previousColor) && scene.caption === previousColor + ' ' + name) {
+          next.caption = `${colorName} ${name}`;
+        }
+      }
+      displayDrawing(next, detail.capturedAt);
+      detail.localStatus = 'Drawing ready.';
+      return;
+    }
+    const isCanvasLocation = /\b(?:in|inside|on) (?:the |your |this |nora(?:’|')s )?(?:nora )?(?:window|canvas)\b/i;
+    const windowRequest = command.split(/[,.!;]|\b(?:but|instead)\b|(?=\bi (?:want|would like)\b)/i).some(clause =>
+      isCanvasLocation.test(clause) &&
+      /^(?:(?:i (?:want|would like) (?:you to )?|can you |could you |please ))?(?:draw|sketch|illustrate|visualize|show|put|render)\b|^i (?:want|would like) (?:it|that|this|them|(?:the |a )?(?:drawing|diagram|visual|sketch))\b/i.test(clause.trim()));
+    const request = /^(?:draw|sketch|illustrate|diagram|visualize)\b/i.test(command) ||
+      /^(?:(?:make|create|show)(?: me)?|i (?:want|would like)) (?:a |the )?(?:drawing|diagram|illustration|sketch)\b/i.test(command) ||
+      /\bas a (?:drawing|diagram|sketch)\b|^show(?: me)? (?:it|that|them|this)\b.*\bhere\b/i.test(command);
+    const replace = /^(?:replace|swap) (?:(?:the |this |that |current )?(?:drawing|diagram|image|picture|sketch)|it|that|this) (?:with|for)\b/i.test(command);
+    const edit = (visible || (detail.pending && sessionView.hidden)) && (
+      /^(?:edit|update|change|revise|redraw|make|recolor|resize) (?:it|that|this|(?:the |current )?(?:drawing|diagram|image|picture|sketch))\b/i.test(command) ||
+      /^(?:add|remove|delete|rename|move|color|recolor|label|make|change|resize|put) (?:\S+ ){0,3}(?:labels?|arrows?|box(?:es)?|circles?|rectangles?|titles?|nodes?|shapes?|colou?rs?)\b/i.test(command)
+    );
+    if (!request && !windowRequest && !replace && !edit) return;
+    detail.prompt = [
+      'Draw directly in the active Nora voice window. Use the discussion to resolve references such as “that” and turn any earlier Mermaid or text explanation of the subject into the actual visual.',
+      'Return one JSON object with version: 1, shapes (1–48, ordered back to front), optional labels (up to 12) and a brief plain-text caption (up to 160 characters).',
+      `Each shape has type (one of ${primitives.join(', ')}), center x (0–480) and y (0–320), w (1–480), h (1–320), six-digit hex color, and optional angle (-360–360 degrees).`,
+      'The canvas is cream, 480 by 320. Use equal width and height for circles and h for line thickness. Labels have text (up to 48 characters), centered x (0–480) and baseline y (0–320). Labels use an 18-unit font. Prefer short labels. Estimate 10 units per character and leave at least 8 units of padding on each side inside any labeled shape. Use light fills behind labels.',
+      'The window renders this JSON itself. Answer directly with the object as your final response. Skip commentary and tools. Reuse the existing drawing for requested edits. If the discussion leaves the subject unclear, return {"version":1,"question":"A brief clarification question?"}.',
+      `Request: ${detail.text}`,
+      `Existing drawing: ${JSON.stringify(scene)}`,
+    ].join('\n');
+  });
+  panel.addEventListener('nora:drawing-answer', ({detail}) => {
+    try {
+      const raw = detail.answer.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+      if (raw.length > 20_000) throw new Error('Drawing is too large.');
+      const data = JSON.parse(raw);
+      if (data?.version === 1 && data.shapes === undefined && typeof data.question === 'string' &&
+          data.question.trim().endsWith('?') && data.question.length <= 160) {
+        detail.answer = data.question.trim();
+        return;
+      }
+      displayDrawing(data, detail.capturedAt);
+      detail.answer = 'I drew it in this window.';
+    } catch {
+      detail.answer = 'I couldn’t draw that. Ask me to draw it again.';
+      show(drawingError, 'Drawing unavailable. Ask Nora to draw it again.');
+    }
+  });
+}
+
 if (new URLSearchParams(location.search).get('view') === 'nora') {
+  mountDrawingResults(panel);
   document.querySelector('.agenthop-home').remove();
   document.title = 'Nora · AgentHop';
   panel.hidden = false;
   const syncPuppetVisibility = () => panel.toggleAttribute('data-puppet-paused', document.hidden);
   syncPuppetVisibility();
   document.addEventListener('visibilitychange', syncPuppetVisibility);
+  document.addEventListener('visibilitychange', () => {
+    if (call && !document.hidden) void watchWork(call);
+  });
   if ('IntersectionObserver' in window) {
     const avatar = panel.querySelector('.call-avatar');
     new IntersectionObserver(([entry]) => {
@@ -767,31 +1252,38 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
     }).observe(avatar);
   }
   showThread(noraThread);
-  messageForm.addEventListener('submit', event => {
+  restoreReports();
+  restoreWorkHistory();
+  composer.addEventListener('submit', event => {
     event.preventDefault();
     const text = messageInput.value.trim();
     if (!text) return;
     const current = call || createConversation();
     stopSpeaking(current);
     resetSpeech(current);
-    if (current.sessionLookup) sessionView.hidden = true;
-    current.textCapture = ++current.captureId;
+    if (current.sessionLookup) hideSessionVisual();
+    const captureId = ++current.captureId;
+    current.textCapture = captureId;
+    addMessage('You', text);
     messageInput.value = '';
-    messageInput.focus();
-    submitMessage(current, text, current.textCapture);
+    const drawingCleared = submitMessage(current, text, captureId, performance.now());
+    if (!drawingCleared) messageInput.focus();
   });
   toggle.addEventListener('click', () => {
     if (call?.audio) endVoice(call);
     else void start();
   });
   mute.addEventListener('click', () => {
-    call.muted = !call.muted;
-    call.stream.getAudioTracks().forEach(track => { track.enabled = !call.muted; });
-    mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
-    resetSpeech(call);
-    showMic(call.muted ? 'muted' : 'live');
-    deliverReply(call);
-    if (!call.latest && !call.pending && !call.speech) listen(call);
+    const current = call;
+    current.muted = !current.muted;
+    current.stream.getAudioTracks().forEach(track => { track.enabled = !current.muted; });
+    // Drop queued frames from the previous capture period, even after a quick unmute.
+    current.mic.port.postMessage({muted: current.muted, generation: ++current.micGeneration});
+    mute.textContent = current.muted ? 'Unmute mic' : 'Mute mic';
+    showMic(current.muted ? 'muted' : 'live');
+    if (current.muted) captureSpeech(current);
+    deliverReply(current);
+    if (!current.latest && !current.pending && !current.speech && !current.launches) listen(current);
   });
   interrupt.addEventListener('click', () => {
     if (!call?.speech) return;
@@ -805,7 +1297,9 @@ if (new URLSearchParams(location.search).get('view') === 'nora') {
   launcher.addEventListener('click', event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (!noraWindow || noraWindow.closed) {
-      noraWindow = window.open(launcher.href, launcher.target, 'popup,width=500,height=680');
+      const width = Math.min(1200, window.screen.availWidth || 1200);
+      const height = Math.min(860, window.screen.availHeight || 860);
+      noraWindow = window.open(launcher.href, launcher.target, `popup,width=${width},height=${height}`);
     }
     if (!noraWindow) return;
     event.preventDefault();

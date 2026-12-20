@@ -82,6 +82,31 @@ def test_voice_recording_checks_access_format_and_size(monkeypatch, dashboard):
     assert calls == [(b"audio", "matroska")]
 
 
+def test_voice_reply_route_requires_owner_and_request_id(monkeypatch, dashboard):
+    async def voice_reply(thread_id, request_id, *, final, queued):
+        assert not final and not queued
+        assert thread_id == OLD_THREAD
+        assert request_id == SHARED_THREAD
+        return "Here is the first reply."
+
+    monkeypatch.setattr(dashboard.control, "voice_reply", voice_reply)
+    client = TestClient(dashboard.app)
+    path = f"/chat/api/threads/{OLD_THREAD}/voice-reply"
+    owner = {"Tailscale-User-Login": "owner@example.test"}
+    assert client.get(path, params={"requestId": SHARED_THREAD}).status_code == 403
+    assert client.get(path, headers=owner, params={"requestId": "invalid"}).status_code == 400
+    response = client.get(path, headers=owner, params={"requestId": SHARED_THREAD})
+    assert response.json() == {"text": "Here is the first reply."}
+    assert response.headers["cache-control"] == "no-store"
+    playback = []
+    monkeypatch.setattr(dashboard.control, "voice_playback", lambda *args: playback.append(args))
+    params = {"requestId": SHARED_THREAD}
+    assert client.post(path, headers=owner, params=params).status_code == 403
+    assert client.post(path, headers={**owner, "Origin": "https://laptop.example.test"}, params=params).json() == {"ok": True}
+    assert playback == [(OLD_THREAD, SHARED_THREAD)]
+
+
+
 @pytest.mark.parametrize("configured, expected", [(None, "base"), ("small.en", "small.en")])
 def test_voice_model_selection(monkeypatch, dashboard, configured, expected):
     import voice_transcription

@@ -8,8 +8,8 @@
   <script defer src="/agenthop/sessions.js"></script>
   <script type="module" src="/agenthop/call.mjs"></script>
   <link rel="stylesheet" href="/agenthop/nora.css">
-  <script type="module" src="/agenthop/nora-studio.mjs"></script>
   <script type="module" src="/agenthop/nora-loader.mjs"></script>
+  <script type="module" src="/agenthop/nora-studio.mjs"></script>
 </head>
 <body>
   <main class="agenthop-home">
@@ -62,68 +62,78 @@
     </template>
   </main>
   <main id="call-panel" class="nora-window" aria-labelledby="call-name" data-call-state="idle" hidden>
-    <header class="call-identity">
-      <div class="call-heading">
-        <div>
-          <h1 id="call-name">Nora</h1>
-          <p id="call-status" role="status">Ready</p>
+    <div class="call-interaction">
+      <header class="call-identity">
+        <div class="call-heading">
+          <div>
+            <h1 id="call-name">Nora</h1>
+            <p id="call-status" role="status">Ready</p>
+          </div>
+          <div class="call-listening-status">
+            <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span id="call-mic-status" hidden></span>
+          </div>
         </div>
-        <div class="call-listening-status">
-          <span id="call-meter" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span id="call-mic-status" hidden></span>
+        <div class="call-avatar" aria-hidden="true">
+          <img class="nora-portrait" loading="lazy" src="/agenthop/nora-poster.png" alt="">
+          <canvas class="nora-model" hidden></canvas>
         </div>
+      </header>
+      <div class="call-controls">
+        <button id="call-toggle" type="button">Start call</button>
+        <button id="call-mute" type="button" hidden disabled>Mute mic</button>
+        <button id="call-interrupt" type="button" aria-label="Interrupt Nora" hidden>Interrupt</button>
+        <a id="call-chat" target="_blank" rel="noopener" hidden>Conversation history</a>
       </div>
-      <div class="call-avatar" aria-hidden="true">
-        <img class="nora-portrait" src="/agenthop/nora-poster.png" loading="lazy" alt="">
-        <canvas class="nora-model" hidden></canvas>
-        <div class="nora-signal"><i></i><i></i><i></i></div>
+      <div id="nora-messages" role="log" aria-label="Typed conversation" tabindex="0" hidden></div>
+      <form id="nora-composer">
+        <label for="nora-message">Message Nora</label>
+        <div class="nora-composer-row">
+          <input id="nora-message" name="message" type="text" maxlength="15000" autocomplete="off" required>
+          <button type="submit">Send</button>
+        </div>
+      </form>
+      <p id="nora-drawing-error" role="alert" hidden></p>
+      <div id="call-work-result" hidden>
+        <p id="call-work-message" role="status" hidden></p>
+        <a id="call-work-link" target="_blank" rel="noopener">Open work session</a>
       </div>
-    </header>
-    <div class="call-controls">
-      <button id="call-toggle" type="button">Start call</button>
-      <button id="call-mute" type="button" hidden disabled>Mute mic</button>
-      <button id="call-interrupt" type="button" aria-label="Interrupt Nora" hidden>Interrupt</button>
-      <a id="call-chat" target="_blank" rel="noopener" hidden>Conversation history</a>
+      <details id="nora-work-history" hidden>
+        <summary>Work reports</summary>
+        <ul id="nora-work-history-list"></ul>
+      </details>
+      <details id="nora-studio" class="nora-studio">
+        <summary>Shape workshop <span id="nora-shape-count"></span></summary>
+        <div class="nora-studio-tools">
+          <label>Shape <select id="nora-shape"></select></label>
+          <label>Color <input id="nora-color" type="color" value="#f0a2be"></label>
+          <button id="nora-add" type="button">Add</button>
+          <button id="nora-undo" type="button" disabled>Undo</button>
+        </div>
+        <svg id="nora-workshop-canvas" viewBox="0 0 480 320" role="img" aria-label="Shape composition"></svg>
+        <div class="nora-studio-actions">
+          <button id="nora-open" type="button">Open JSON</button>
+          <input id="nora-file" type="file" accept=".json,application/json" hidden>
+          <button id="nora-save" type="button" disabled>Save JSON</button>
+          <button id="nora-export" type="button" disabled>Export SVG</button>
+          <button id="nora-commit" type="button" disabled>Commit scene</button>
+        </div>
+        <p id="nora-studio-status" role="status">Ask Nora to draw in the shape workshop, or add shapes yourself.</p>
+      </details>
     </div>
-    <section id="call-sessions" aria-labelledby="call-sessions-title" hidden>
-      <div class="call-sessions-heading">
-        <h2 id="call-sessions-title">Work sessions</h2>
-        <a href="/agenthop/" target="_blank" rel="noopener">Masterview</a>
-      </div>
-      <p id="call-sessions-message" role="status"></p>
-      <dl id="call-session-counts" hidden></dl>
-    </section>
-    <form id="nora-message" class="nora-message">
-      <label for="nora-text">Message Nora</label>
-      <div>
-        <input id="nora-text" name="message" type="text" autocomplete="off" required maxlength="2000">
-        <button type="submit">Send</button>
-      </div>
-    </form>
-    <div class="call-conversation">
-      <p id="call-you" hidden></p>
-      <p id="call-progress" aria-live="polite" hidden></p>
-      <p id="call-reply" aria-live="polite" hidden></p>
-      <ul id="call-handoffs" aria-label="Separate work sessions" aria-live="polite" hidden></ul>
+    <div id="nora-visual" hidden>
+      <section id="call-sessions" aria-labelledby="call-sessions-title" hidden>
+        <div class="call-sessions-heading">
+          <h2 id="call-sessions-title">Work sessions</h2>
+          <a href="/agenthop/" target="_blank" rel="noopener">Masterview</a>
+        </div>
+        <p id="call-sessions-message" role="status"></p>
+        <ul id="call-session-list" role="list" aria-label="Masterview sessions" hidden></ul>
+      </section>
+      <figure id="nora-drawing" hidden>
+        <svg id="nora-canvas" viewBox="0 0 480 320" role="img" aria-label="Nora’s drawing"></svg>
+      </figure>
     </div>
-    <details id="nora-studio" class="nora-studio">
-      <summary>Shape workshop <span id="nora-shape-count"></span></summary>
-      <div class="nora-studio-tools">
-        <label>Shape <select id="nora-shape"></select></label>
-        <label>Color <input id="nora-color" type="color" value="#f0a2be"></label>
-        <button id="nora-add" type="button">Add</button>
-        <button id="nora-undo" type="button" disabled>Undo</button>
-      </div>
-      <svg id="nora-canvas" viewBox="0 0 480 320" role="img" aria-label="Shape composition"></svg>
-      <div class="nora-studio-actions">
-        <button id="nora-open" type="button">Open JSON</button>
-        <input id="nora-file" type="file" accept=".json,application/json" hidden>
-        <button id="nora-save" type="button" disabled>Save JSON</button>
-        <button id="nora-export" type="button" disabled>Export SVG</button>
-        <button id="nora-commit" type="button" disabled>Commit scene</button>
-      </div>
-      <p id="nora-studio-status" role="status">Ask Nora to draw something, or add shapes yourself.</p>
-    </details>
   </main>
 </body>
 </html>

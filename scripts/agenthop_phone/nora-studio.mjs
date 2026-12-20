@@ -54,7 +54,7 @@ function download(name, data, type) {
 function mount(panel) {
   const get = name => document.getElementById('nora-' + name);
   const studio = get('studio');
-  const canvas = get('canvas');
+  const canvas = get('workshop-canvas');
   const picker = get('shape');
   const count = get('shape-count');
   const status = get('studio-status');
@@ -183,14 +183,14 @@ function mount(panel) {
     update(next, 'Shape moved.');
   });
 
-  panel.addEventListener('nora:drawing-request', ({detail}) => {
+  panel.addEventListener('nora:workshop-request', ({detail}) => {
     const command = detail.text.replace(/^(?:(?:hey nora|nora|please|can you)[,\s]+)*/i, '');
     if (!/^(?:draw|sketch|illustrate)\b|\b(?:with|using|out of|from)\s+(?:primitive\s+|geometric\s+)?shapes\b|\bshape (?:workshop|scene)\b/i.test(command)) return;
     studio.open = true;
     status.textContent = 'Nora is composing the scene…';
     detail.prompt = `Draw in Nora's shape workshop. Return only one JSON object with version: 1 and a shapes array of 1–48 items, ordered back to front. No tools, files, or discussion are needed. Each item must have type (one of ${primitives.join(', ')}), x (0–480, center), y (0–320, center), w (1–480), h (1–320), color (six-digit hex), and optional angle (-360–360 degrees). The canvas is 480 by 320 and cream. Use equal width and height for circles and use h for line thickness. Preserve the existing scene only if asked to edit or add to it.\nRequest: ${detail.text}\nExisting scene: ${JSON.stringify(scene())}`;
   });
-  panel.addEventListener('nora:drawing-answer', ({detail}) => {
+  panel.addEventListener('nora:workshop-answer', ({detail}) => {
     try {
       const raw = detail.answer.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
       const next = parseScene(JSON.parse(raw));

@@ -48,12 +48,13 @@ class PromptCancelled(ChatError):
 
 
 class PromptSubmission:
-    def __init__(self, *, voice=False):
+    def __init__(self, *, voice=False, nora_scope=None):
         self.result = None
         self.preparation = None
         self.cancelled = False
         self.dispatched = False
         self.voice = voice
+        self.nora_scope = nora_scope
 
     def check(self):
         if self.cancelled:
