@@ -94,8 +94,6 @@
   padding: .75rem 0 0;
 }
 #nora-open-sessions h2 { margin: 0; }
-#nora-open-sessions-refresh { font-size: .9rem; }
-#nora-open-sessions-refresh[aria-disabled="true"] { opacity: .65; cursor: default; }
 #nora-open-sessions-status { color: var(--nora-muted); font-size: .875rem; }
 #nora-open-sessions-status:empty { display: none; }
 #nora-open-sessions-list {

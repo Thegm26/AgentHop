@@ -27,7 +27,7 @@ function noraPage() {
   return page
 }
 
-async function openCall(window, fetch) {
+async function openCall(window, fetch, {deferGreeting = false} = {}) {
   const { document } = window
   const playback = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() }
   let audio
@@ -35,8 +35,17 @@ async function openCall(window, fetch) {
   let microphone
   let micGeneration = 0
   const spoken = []
-  window.fetch = (path, options) => {
-    if (path === threads && !options.method) return Promise.resolve(response({ threads: [] }))
+  const greetingBuffer = {}
+  const greeting = {requested: false, played: false}
+  let releaseGreeting
+  window.fetch = async (path, options) => {
+    if (path === threads && !options.method) return response({ threads: [] })
+    if (path === speak && JSON.parse(options.body).text === 'Hi, I’m here.') {
+      greeting.requested = true
+      greeting.signal = options.signal
+      if (deferGreeting) await new Promise(resolve => { releaseGreeting = resolve })
+      return {ok: true, arrayBuffer: async () => greetingBuffer}
+    }
     if (path === speak) spoken.push(JSON.parse(options.body).text)
     return fetch(path, options)
   }
@@ -51,13 +60,18 @@ async function openCall(window, fetch) {
     audioWorklet = { addModule: async () => {} }
     resume = vi.fn(async () => { this.state = 'running' })
     close = async () => {}
-    decodeAudioData = async () => ({})
+    decodeAudioData = async buffer => buffer === greetingBuffer ? greetingBuffer : ({})
     createMediaStreamSource = () => ({ connect: vi.fn() })
     createBufferSource = () => {
       const source = {
-        connect: playback.connect,
-        disconnect: playback.disconnect,
+        connect(...args) { if (source.buffer !== greetingBuffer) playback.connect(...args) },
+        disconnect(...args) { if (source.buffer !== greetingBuffer) playback.disconnect(...args) },
         start() {
+          if (source.buffer === greetingBuffer) {
+            greeting.played = true
+            queueMicrotask(() => source.onended?.())
+            return
+          }
           playback.onended = () => source.onended?.()
           playback.start()
         },
@@ -87,18 +101,52 @@ async function openCall(window, fetch) {
   expect(byId('call-panel').hidden).toBe(false)
   byId('call-toggle').click()
   await vi.waitFor(() => expect(status()).toMatch(/Listening…$/))
+  if (!deferGreeting) await vi.waitFor(() => {
+    expect(greeting.played).toBe(true)
+    expect(status()).toMatch(/Listening…$/)
+  })
 
   function feed(count, level, generation = micGeneration) {
     const data = { frame: new Int16Array(960).fill(level), generation }
     for (let frame = 0; frame < count; frame++) microphone.onmessage({ data })
   }
 
-  return { audio, byId, feed, playback, spoken, status, track }
+  return { audio, byId, feed, playback, spoken, status, track, greeting, releaseGreeting: () => releaseGreeting?.() }
 }
 
 function response(body, status = 200) {
   return { ok: status < 400, status, json: async () => body }
 }
+
+test('opens the call immediately and speaks one short greeting once audio is ready', async () => {
+  const {window} = noraPage()
+  try {
+    const fetch = vi.fn(async () => response({reports: []}))
+    const {byId, status, greeting, releaseGreeting} = await openCall(window, fetch, {deferGreeting: true})
+    expect(greeting.requested).toBe(true)
+    expect(greeting.played).toBe(false)
+    expect(status()).toBe('Hi, I’m here. Listening…')
+    expect(byId('call-mute').disabled).toBe(false)
+    releaseGreeting()
+    await vi.waitFor(() => expect(greeting.played).toBe(true))
+    await vi.waitFor(() => expect(status()).toBe('Listening…'))
+    byId('call-toggle').click()
+  } finally { window.close() }
+})
+
+test('cancels the opening greeting when the user speaks first', async () => {
+  const {window} = noraPage()
+  try {
+    const fetch = vi.fn(async () => response({reports: []}))
+    const {byId, feed, status, greeting, releaseGreeting} = await openCall(window, fetch, {deferGreeting: true})
+    feed(8, 2000)
+    expect(greeting.signal.aborted).toBe(true)
+    expect(status()).toBe('Listening…')
+    releaseGreeting()
+    expect(greeting.played).toBe(false)
+    byId('call-toggle').click()
+  } finally { window.close() }
+})
 
 test.each([
   { muted: true, hidden: false },
@@ -546,7 +594,7 @@ test('migrates the tab-only Nora conversation and recovers after it is deleted',
   })
   try {
     const { byId, feed, status } = await openCall(window, fetch)
-    expect(status()).toBe('Resumed. Listening…')
+    expect(status()).toBe('Listening…')
     expect(byId('call-chat').getAttribute('href')).toBe('/agenthop/chat#' + id)
     expect(window.localStorage.getItem(threadKey)).toBe(id)
     expect(window.sessionStorage.getItem(threadKey)).toBeNull()
@@ -580,7 +628,7 @@ test('a fresh tab sends the first follow-up to the saved call chat', async () =>
   try {
     const { byId, feed, status } = await openCall(window, fetch)
     expect(window.sessionStorage.getItem(threadKey)).toBeNull()
-    expect(status()).toBe('Resumed. Listening…')
+    expect(status()).toBe('Listening…')
     expect(byId('call-chat').getAttribute('href')).toBe('/agenthop/chat#' + id)
     expect(fetch).not.toHaveBeenCalled()
     feed(8, 2000)

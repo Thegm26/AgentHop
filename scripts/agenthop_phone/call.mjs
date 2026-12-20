@@ -298,9 +298,9 @@ function speechChunks(text) {
   return chunks;
 }
 
-function prepareSpeech(current, speech, text) {
+function prepareSpeech(current, speech, text, timeout = 12_000) {
   const prepared = {ready: false};
-  prepared.audio = bounded(speech.abort.signal, 12_000, 'Speech generation timed out.', async signal => {
+  prepared.audio = bounded(speech.abort.signal, timeout, 'Speech generation timed out.', async signal => {
     const response = await fetch('/agenthop/chat/api/speak', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -368,7 +368,7 @@ async function playSpeech(current, speech, buffer, onStart) {
   });
 }
 
-async function speak(current, text, {workUpdate = false, onStart} = {}) {
+async function speak(current, text, {workUpdate = false, onStart, greeting = false} = {}) {
   if (!current.audio) {
     showState('answering', 'Reply ready');
     return;
@@ -380,9 +380,9 @@ async function speak(current, text, {workUpdate = false, onStart} = {}) {
   const chunks = workUpdate ? [text] : speechChunks(text);
   let message = 'Listening…';
   try {
-    let prepared = prepareSpeech(current, speech, chunks[0]);
+    let prepared = prepareSpeech(current, speech, chunks[0], greeting ? 3_000 : 12_000);
     for (let index = 0; index < chunks.length; index++) {
-      if (!prepared.ready) showState('thinking', index ? 'Preparing the next part…' : 'Preparing spoken reply…');
+      if (!prepared.ready && !greeting) showState('thinking', index ? 'Preparing the next part…' : 'Preparing spoken reply…');
       const audio = await prepared.audio;
       if (current.speech !== speech) return;
       const playing = playSpeech(current, speech, audio, onStart);
@@ -395,7 +395,7 @@ async function speak(current, text, {workUpdate = false, onStart} = {}) {
       }
     }
   } catch (error) {
-    message = error.message || 'Voice playback unavailable.';
+    if (!greeting) message = error.message || 'Voice playback unavailable.';
   }
   if (current.speech !== speech) return;
   stopSpeaking(current);
@@ -403,7 +403,7 @@ async function speak(current, text, {workUpdate = false, onStart} = {}) {
     showState(current.turnState.state, current.turnState.message);
   }
   else listen(current, message);
-  if (!workUpdate) void deliverWorkReport(current).catch(() => {});
+  if (!workUpdate && !greeting) void deliverWorkReport(current).catch(() => {});
 }
 
 async function pollReply(current, requestId, sentText, signal) {
@@ -1043,7 +1043,10 @@ async function start() {
     resetSpeech(current);
     mute.disabled = false;
     showMic('live');
-    listen(current, current.thread ? 'Resumed. Listening…' : 'Listening…');
+    listen(current, 'Hi, I’m here. Listening…');
+    if (!current.latest && !current.pending && !current.launches && !current.speech) {
+      void speak(current, 'Hi, I’m here.', {greeting: true});
+    }
   } catch (error) {
     if (starting()) endVoice(current, error.name === 'NotAllowedError' ? 'Allow microphone access and start the call again.' : 'Could not open the microphone.');
   }
@@ -1236,40 +1239,45 @@ function mountDrawingResults(panel) {
 
 function mountOpenSessions() {
   const list = document.getElementById('nora-open-sessions-list');
-  const refresh = document.getElementById('nora-open-sessions-refresh');
   const message = document.getElementById('nora-open-sessions-status');
   let loading = false;
+  let signature;
 
   async function load() {
-    if (loading) return;
+    if (loading || !list.isConnected || document.hidden) return;
     loading = true;
-    refresh.setAttribute('aria-disabled', 'true');
-    message.textContent = 'Loading open sessions…';
     try {
       // This is the same roster and live flag used by agenthop_list_sessions(open_only).
       const {threads: roster} = await request(null, threads);
-      const open = roster.filter(session => session.live && !session.archived);
-      list.replaceChildren(...open.map(session => {
-        const row = document.createElement('li');
-        const link = document.createElement('a');
-        link.textContent = session.title || 'Untitled conversation';
-        link.href = `/agenthop/?session=${encodeURIComponent(session.id)}`;
-        link.target = 'AgentHopMasterview';
-        row.append(link);
-        return row;
-      }));
+      const open = roster.filter(session => session.live && !session.archived && !session.archived_in_agenthop);
+      const next = JSON.stringify(open.map(({id, title}) => [id, title]));
+      if (next !== signature) {
+        const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
+        list.replaceChildren(...open.map(session => {
+          const row = document.createElement('li');
+          const link = document.createElement('a');
+          link.textContent = session.title || 'Untitled conversation';
+          link.href = `/agenthop/?session=${encodeURIComponent(session.id)}`;
+          link.target = 'AgentHopMasterview';
+          row.append(link);
+          return row;
+        }));
+        signature = next;
+        if (focused) [...list.querySelectorAll('a')].find(link => link.getAttribute('href') === focused)?.focus({preventScroll: true});
+      }
       list.hidden = !open.length;
       message.textContent = open.length ? '' : 'No open sessions.';
     } catch {
-      message.textContent = list.hidden ? 'Open sessions unavailable. Try refreshing.' :
-        'Couldn’t refresh open sessions. Showing the previous list.';
+      message.textContent = list.hidden ? 'Open sessions unavailable. Retrying automatically.' :
+        'Showing previous sessions. Retrying automatically.';
     } finally {
       loading = false;
-      refresh.removeAttribute('aria-disabled');
     }
   }
 
-  refresh.addEventListener('click', () => void load());
+  setInterval(() => void load(), 10_000);
+  window.addEventListener('focus', () => void load());
+  document.addEventListener('visibilitychange', () => void load());
   void load();
 }
 

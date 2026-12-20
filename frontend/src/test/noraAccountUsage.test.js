@@ -14,11 +14,17 @@ function openNora(sessions = [], {expanded = false} = {}) {
     url: 'https://agenthop.test/agenthop/?view=nora',
   })
   const usage = vi.fn(async () => ({ok: true, json: async () => ({accounts: []})}))
+  const intervals = []
+  const setInterval = window.setInterval.bind(window)
+  window.setInterval = (callback, delay, ...args) => {
+    intervals.push({callback, delay})
+    return setInterval(callback, delay, ...args)
+  }
   window.fetch = (url, options) => url.startsWith(endpoint) ? usage(url, options) :
     Promise.resolve({ ok: true, json: async () => ({ threads: sessions }) })
   window.eval(script)
   const byId = id => window.document.getElementById(id)
-  return { window, usage, disclosure: byId('nora-usage'), list: byId('nora-usage-accounts'),
+  return { window, usage, intervals, disclosure: byId('nora-usage'), list: byId('nora-usage-accounts'),
     refresh: byId('nora-usage-refresh'), status: byId('nora-usage-status') }
 }
 
@@ -47,6 +53,29 @@ test('lists open conversations in Nora with links to the Masterview chat', async
   } finally {
     window.close()
   }
+})
+
+test('refreshes open conversations on the live polling cadence and on focus', async () => {
+  const sessions = [{id: 'first', title: 'First session', live: true}]
+  const {window, intervals} = openNora(sessions)
+  try {
+    const list = window.document.getElementById('nora-open-sessions-list')
+    await vi.waitFor(() => expect(list.textContent).toBe('First session'))
+    expect(window.document.querySelector('#nora-open-sessions button')).toBeNull()
+    const link = list.querySelector('a')
+    link.focus()
+    const poll = intervals.find(interval => interval.delay === 10_000)
+    expect(poll).toBeDefined()
+    poll.callback()
+    await vi.waitFor(() => expect(list.querySelector('a')).toBe(link))
+    sessions.push({id: 'second', title: 'Second session', live: true})
+    window.dispatchEvent(new window.Event('focus'))
+    await vi.waitFor(() => expect(list.children).toHaveLength(2))
+    expect(window.document.activeElement.getAttribute('href')).toBe('/agenthop/?session=first')
+    sessions[0].live = false
+    poll.callback()
+    await vi.waitFor(() => expect(list.textContent).toBe('Second session'))
+  } finally { window.close() }
 })
 
 test('internal workshop results display on the drawing canvas without exposing the workshop', () => {
