@@ -63,12 +63,7 @@
 }
 #nora-usage { margin: 0; }
 #nora-usage summary { font-weight: 650; }
-.nora-usage-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: .5rem 1rem;
+#nora-usage-status {
   padding-bottom: .65rem;
   color: var(--nora-muted);
   font-size: .9rem;

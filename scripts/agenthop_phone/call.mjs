@@ -1237,6 +1237,13 @@ function mountDrawingResults(panel) {
   });
 }
 
+function pollVisibleSidebar(load) {
+  setInterval(() => void load(), 10_000);
+  window.addEventListener('focus', () => void load());
+  document.addEventListener('visibilitychange', () => void load());
+  void load();
+}
+
 function mountOpenSessions() {
   const list = document.getElementById('nora-open-sessions-list');
   const message = document.getElementById('nora-open-sessions-status');
@@ -1275,16 +1282,12 @@ function mountOpenSessions() {
     }
   }
 
-  setInterval(() => void load(), 10_000);
-  window.addEventListener('focus', () => void load());
-  document.addEventListener('visibilitychange', () => void load());
-  void load();
+  pollVisibleSidebar(load);
 }
 
 function mountAccountUsage() {
   const disclosure = document.getElementById('nora-usage');
   const list = document.getElementById('nora-usage-accounts');
-  const refresh = document.getElementById('nora-usage-refresh');
   const message = document.getElementById('nora-usage-status');
   const endpoint = '/agenthop/api/session-accounts';
   const resetFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
@@ -1293,7 +1296,7 @@ function mountAccountUsage() {
     ['Weekly', 'weekly_used', 'weekly_reset'],
   ];
   let accounts;
-  let checkAgain = false;
+  let loading = false;
   let resetTimer;
 
   function node(tag, value, className) {
@@ -1313,11 +1316,12 @@ function mountAccountUsage() {
       if (account.active) row.append(node('span', 'Selected', 'nora-usage-selected'));
       const unavailable = account.duplicate ? 'Duplicate account' :
         !account.authenticated ? 'Sign-in required' :
-          account.status === 'error' ? 'Usage check failed' : '';
+          account.status === 'error' && !account.usage_stale ? 'Usage check failed' : '';
       if (unavailable) {
         row.append(node('p', unavailable, 'nora-usage-note'));
         return row;
       }
+      if (account.usage_stale) row.append(node('p', 'Previous usage · check unavailable', 'nora-usage-note'));
       const limits = node('dl', '', 'nora-usage-limits');
       for (const [label, usedKey, resetKey] of windows) {
         const used = account[usedKey];
@@ -1341,48 +1345,41 @@ function mountAccountUsage() {
     }
   }
 
-  async function load(force = false) {
-    if (!disclosure.isConnected || !disclosure.open || document.hidden) return;
-    if (refresh.disabled) {
-      checkAgain = true;
-      return;
-    }
-    refresh.disabled = true;
-    message.textContent = 'Checking account usage…';
+  async function load() {
+    if (loading || !disclosure.isConnected || document.hidden) return;
+    loading = true;
     try {
-      const data = await request(null, force ? endpoint + '/refresh' : endpoint, force ? {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
-      } : {});
-      accounts = data.accounts.slice().sort((a, b) => Number(b.active) - Number(a.active));
+      // The GET endpoint refreshes upstream usage only when its shared cache expires.
+      const {accounts: latest} = await request(null, endpoint);
+      accounts = latest.map(account => {
+        if (!account.authenticated || account.duplicate || !['error', 'unknown'].includes(account.status)) return account;
+        const previous = accounts?.find(row => row.id === account.id && row.authenticated && !row.duplicate);
+        if (!previous || !windows.some(([, usedKey]) => Number.isFinite(previous[usedKey]))) return account;
+        const retained = {...account, usage_stale: true};
+        for (const [, usedKey, resetKey] of windows) {
+          retained[usedKey] = previous[usedKey];
+          retained[resetKey] = previous[resetKey];
+        }
+        return retained;
+      }).sort((a, b) => Number(b.active) - Number(a.active));
       render();
       message.textContent = accounts.length ? 'Last reported usage. Reset times are local.' : 'No Codex accounts configured.';
     } catch {
       if (accounts) render();
-      message.textContent = accounts?.length ? 'Couldn’t update usage. Showing the previous snapshot.' : 'Account usage unavailable. Try refreshing.';
+      message.textContent = accounts ? 'Showing previous usage. Retrying automatically.' : 'Account usage unavailable. Retrying automatically.';
     } finally {
-      refresh.disabled = false;
-      if (checkAgain) {
-        checkAgain = false;
-        void load();
-      }
+      loading = false;
     }
   }
 
   disclosure.addEventListener('toggle', () => {
     if (!disclosure.open) clearTimeout(resetTimer);
-    else void load();
+    else if (accounts) render();
   });
-  refresh.addEventListener('click', () => void load(true));
   window.addEventListener('storage', event => {
     if (event.key === 'agenthop.account.changed') void load();
   });
-  document.addEventListener('visibilitychange', () => {
-    if (disclosure.open && !document.hidden) {
-      if (accounts) render();
-      else if (!refresh.disabled) void load();
-    }
-  });
-  if (disclosure.open) void load();
+  pollVisibleSidebar(load);
 }
 
 if (new URLSearchParams(location.search).get('view') === 'nora') {

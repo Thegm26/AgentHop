@@ -40,6 +40,7 @@ async function openCall(window, fetch, {deferGreeting = false} = {}) {
   let releaseGreeting
   window.fetch = async (path, options) => {
     if (path === threads && !options.method) return response({ threads: [] })
+    if (path === '/agenthop/api/session-accounts') return response({ accounts: [] })
     if (path === speak && JSON.parse(options.body).text === 'Hi, I’m here.') {
       greeting.requested = true
       greeting.signal = options.signal

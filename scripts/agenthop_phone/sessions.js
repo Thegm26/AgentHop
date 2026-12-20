@@ -784,6 +784,8 @@
   updateDesktop();
   refreshResources();
   setInterval(() => { if (!document.hidden) refresh(); }, 10000);
+  addEventListener("focus", () => { if (!document.hidden) refresh(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refreshUsage(); }, 30000);
   setInterval(() => { if (!document.hidden) updateDesktop(); }, 10000);
 })();
